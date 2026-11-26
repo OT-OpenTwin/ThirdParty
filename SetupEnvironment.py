@@ -225,7 +225,7 @@ VARS = {
     "ELMERFEM_BIN": r"%ELMERFEM_ROOT%",
 
     # ===== NGSpice =====
-    "NGSPICE_ROOT": r"%OPENTWIN_THIRDPARTY_ROOT%\mySpice\ngspice-41",
+    "NGSPICE_ROOT": r"%OPENTWIN_THIRDPARTY_ROOT%\mySpice\ngspice-47",
 
     # ===== VisualStudio Redist =====
     "VC_REDIST_ROOT": r"%OPENTWIN_THIRDPARTY_ROOT%\VisualStudioRuntime",
@@ -237,8 +237,8 @@ VARS = {
     "CERT_CREATE_TOOLS": r"%OPENTWIN_THIRDPARTY_ROOT%\CertificateCreation",
 
     # ===== NGSpice lib paths =====
-    "NGSPICE_LIBPATHD": r"%OPENTWIN_THIRDPARTY_ROOT%\mySpice\ngspice-41\visualc\sharedspice\Debug.x64",
-    "NGSPICE_LIBPATHR": r"%OPENTWIN_THIRDPARTY_ROOT%\mySpice\ngspice-41\visualc\sharedspice\Release.x64",
+    "NGSPICE_LIBPATHD": r"%OPENTWIN_THIRDPARTY_ROOT%\mySpice\ngspice-47\visualc\sharedspice\Debug.x64",
+    "NGSPICE_LIBPATHR": r"%OPENTWIN_THIRDPARTY_ROOT%\mySpice\ngspice-47\visualc\sharedspice\Release.x64",
 
     # ===== Graphviz =====
     "GRAPHVIZ_BIN": r"%OPENTWIN_THIRDPARTY_ROOT%\Graphviz\Graphviz-12.2.1-win64\bin",
