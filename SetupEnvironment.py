@@ -274,6 +274,25 @@ VARS_LINUX = {
     "OT_PYTHON_INC": r"%OT_PYTHON_ROOT%\python\include\python3.11",
     "OT_PYTHON_LIBPATH": r"%OT_PYTHON_ROOT%\python\lib",
 
+    # ===== OpenSSL =====
+    "OPENSSL_ROOT": r"%OPENTWIN_THIRDPARTY_ROOT%\OpenSSL\OpenSSL-3.5.9\linux",
+    "OPENSSL_INC": r"%OPENSSL_ROOT%\include",
+    "OPENSSL_LIBPATHD": r"%OPENSSL_ROOT%\lib",
+    "OPENSSL_LIBPATHR": r"%OPENSSL_ROOT%\lib",
+    "OPENSSL_LIB": "libssl.so;libcrypto.so",
+    "OPENSSL_DLL": r"%OPENSSL_ROOT%\lib",
+
+    # ===== CURL =====
+    "CURL_ROOT": r"%OPENTWIN_THIRDPARTY_ROOT%\curl\curl-8.23.0\linux",
+    "CURL_INCD": r"%CURL_ROOT%\include",
+    "CURL_INCR": r"%CURL_ROOT%\include",
+    "CURL_LIBD": "libcurl.so",
+    "CURL_LIBR": "libcurl.so",
+    "CURL_LIBPATHD": r"%CURL_ROOT%\lib",
+    "CURL_LIBPATHR": r"%CURL_ROOT%\lib",
+    "CURL_DLLD": r"%CURL_ROOT%\lib",
+    "CURL_DLLR": r"%CURL_ROOT%\lib",
+
     # ===== Google Test =====
     "GOOGLE_TEST_LIBPATHD": r"%GOOGLE_TEST_ROOT%\build\linux-debug\lib",
     "GOOGLE_TEST_LIBPATHR": r"%GOOGLE_TEST_ROOT%\build\linux-release\lib",
