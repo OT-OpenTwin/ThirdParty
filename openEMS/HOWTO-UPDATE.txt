@@ -1,0 +1,100 @@
+Updating openEMS for OpenTwin (Windows x64)
+============================================
+
+OpenEMSService runs its own interpreter from openEMSSolver. Updates are
+independent of the Python version used by OpenTwin's PythonExecution service.
+
+1. Copy the native distribution
+-------------------------------
+Create ThirdParty\openEMS\openEMS_v<X.Y.Z> from the Windows x64 binary archive.
+Copy the contents, including DLLs, plugins, wheels and license files. Avoid an
+extra archive directory level. Keep the previous version intact for rollback.
+Record the archive URL and checksum, Python release and package versions with
+the release. Check that the resulting layout is:
+
+  openEMS_v<X.Y.Z>\
+    openEMS.exe
+    ... native DLLs and other distributed files ...
+    python\                 vendor wheels and examples
+    runtime\                private CPython distribution added below
+      python.exe
+      python3xx.dll
+      python3xx.zip
+      python3xx._pth
+      Lib\site-packages\
+
+2. Select and copy the Python runtime
+-------------------------------------
+Inspect BOTH the openEMS and CSXCAD wheel filenames from this distribution.
+Choose a matching CPython ABI and architecture supported by both. For example,
+cp311-cp311-win_amd64 means standard 64-bit CPython 3.11 on Windows. The two
+packages can have different release numbers. If matching wheels are missing,
+obtain compatible wheels for these native libraries before continuing.
+
+Download the corresponding Windows embeddable package (64-bit) from python.org.
+Extract the entire ZIP, including the standard library, DLLs and license, into
+the new runtime directory. In runtime\python3xx._pth (e.g. python311._pth)
+keep the original paths and add this line once:
+
+Lib\site-packages
+
+Keep isolation enabled. Do not copy a virtual environment or install pip into
+the deployed runtime. Use a separate full x64 CPython installation of the same
+version with pip on the packaging machine.
+
+3. Build the private site-packages directory
+-------------------------------------------
+Run PowerShell from ThirdParty\openEMS. Replace the example version and Python
+selector below with the chosen pair. The example uses the wheels shipped with
+0.0.36. Always start with a fresh target, including after a failed install.
+
+$ErrorActionPreference = 'Stop'
+$solver = (Resolve-Path '.\openEMS_v0.0.36').Path
+$version = '3.11'
+$tag = 'cp' + $version.Replace('.', '')
+$target = Join-Path $solver 'runtime\Lib\site-packages'
+if (Test-Path $target) { throw 'Use a fresh site-packages target' }
+$wheels = foreach ($name in 'CSXCAD','openEMS') {
+    $files = @(Get-ChildItem "$solver\python\$name-*-$tag-$tag-win_amd64.whl")
+    if ($files.Count -ne 1) { throw "Expected one $name wheel for $tag" }
+    $files[0].FullName
+}
+py "-$version" -m pip install --only-binary=:all: --ignore-installed --no-compile --target "$target" @wheels numpy h5py
+if ($LASTEXITCODE) { throw 'Package installation failed' }
+py "-$version" -m pip list --path "$target" --format=freeze | Set-Content "$solver\packages.txt" -Encoding ascii
+if ($LASTEXITCODE) { throw 'Package inventory failed' }
+
+Keep all transitive dependencies, bundled DLL directories, metadata and licenses.
+Use the tested packages.txt as a pip constraints file (-c) for repeat builds
+of the same release. Check git status for ignored binaries and package files.
+Verify the release can be reproduced from a clean checkout.
+
+4. Connect the release to OpenTwin
+----------------------------------
+Update FDTD_ROOT and FDTD_INC in ThirdParty\SetupEnvironment.py and check
+FDTD_BIN. Update the openEMS source in OpenTwin\Scripts\DeploymentManifest.py.
+The complete version directory must go to %OT_DEPLOYMENT_DIR%\openEMSSolver.
+Refresh the development environment after changing paths.
+
+The service starts runtime\python.exe -B -u input.py with the simulation
+directory as its working directory. It sets OPENEMS_INSTALL_PATH and prepends
+the solver directory to PATH for the child process.
+
+5. Verify the deployment
+------------------------
+From OpenTwin\Scripts\BuildAndTest run BuildAll.bat, then CreateDeployment.bat
+after a successful build. Use a clean deployment to exclude stale DLLs.
+In a fresh PowerShell with OT_DEPLOYMENT_DIR set, run:
+
+$solver = Join-Path $env:OT_DEPLOYMENT_DIR 'openEMSSolver'
+$env:OPENEMS_INSTALL_PATH = $solver
+$env:PATH = "$solver;$env:PATH"
+& "$solver\runtime\python.exe" -u -c "import sys, numpy, h5py, CSXCAD, openEMS; from CSXCAD import ContinuousStructure; from openEMS import openEMS as Solver; print(sys.version, sys.executable); print(numpy.__file__, h5py.__file__, CSXCAD.__file__, openEMS.__file__)"
+if ($LASTEXITCODE) { throw 'Solver import test failed' }
+
+All four module paths must be inside the deployed runtime. Run test.bat Release
+in OpenTwin\Services\OpenEMSService after the release build and deployment.
+The test uses %OPENTWIN_DEV_ROOT%\Deployment\openEMSSolver, runs a short FDTD
+simulation and checks port data, progress parsing and Python error reporting.
+Finally compare a known OpenTwin project with the previous release, including
+the result import, progress display and cleanup.
