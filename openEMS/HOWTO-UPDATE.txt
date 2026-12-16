@@ -6,6 +6,8 @@ independent of the Python version used by OpenTwin's PythonExecution service.
 
 1. Copy the native distribution
 -------------------------------
+Download the MSVC x64 ZIP from https://github.com/thliebig/openEMS-Project/releases
+and check its SHA256 against the release asset digest.
 Create ThirdParty\openEMS\openEMS_v<X.Y.Z> from the Windows x64 binary archive.
 Copy the contents, including DLLs, plugins, wheels and license files. Avoid an
 extra archive directory level. Keep the previous version intact for rollback.
@@ -27,13 +29,13 @@ the release. Check that the resulting layout is:
 -------------------------------------
 Inspect BOTH the openEMS and CSXCAD wheel filenames from this distribution.
 Choose a matching CPython ABI and architecture supported by both. For example,
-cp311-cp311-win_amd64 means standard 64-bit CPython 3.11 on Windows. The two
+cp313-cp313-win_amd64 means standard 64-bit CPython 3.13 on Windows. The two
 packages can have different release numbers. If matching wheels are missing,
 obtain compatible wheels for these native libraries before continuing.
 
 Download the corresponding Windows embeddable package (64-bit) from python.org.
 Extract the entire ZIP, including the standard library, DLLs and license, into
-the new runtime directory. In runtime\python3xx._pth (e.g. python311._pth)
+the new runtime directory. In runtime\python3xx._pth (e.g. python313._pth)
 keep the original paths and add this line once:
 
 Lib\site-packages
@@ -46,11 +48,11 @@ version with pip on the packaging machine.
 -------------------------------------------
 Run PowerShell from ThirdParty\openEMS. Replace the example version and Python
 selector below with the chosen pair. The example uses the wheels shipped with
-0.0.36. Always start with a fresh target, including after a failed install.
+0.37.0. Always start with a fresh target, including after a failed install.
 
 $ErrorActionPreference = 'Stop'
-$solver = (Resolve-Path '.\openEMS_v0.0.36').Path
-$version = '3.11'
+$solver = (Resolve-Path '.\openEMS_v0.37.0').Path
+$version = '3.13'
 $tag = 'cp' + $version.Replace('.', '')
 $target = Join-Path $solver 'runtime\Lib\site-packages'
 if (Test-Path $target) { throw 'Use a fresh site-packages target' }
@@ -74,7 +76,8 @@ Verify the release can be reproduced from a clean checkout.
 Update FDTD_ROOT and FDTD_INC in ThirdParty\SetupEnvironment.py and check
 FDTD_BIN. Update the openEMS source in OpenTwin\Scripts\DeploymentManifest.py.
 The complete version directory must go to %OT_DEPLOYMENT_DIR%\openEMSSolver.
-Refresh the development environment after changing paths.
+Refresh the development environment after changing paths. Replace the whole
+solver directory when deploying manually to avoid stale DLLs and Python files.
 
 The service starts runtime\python.exe -B -u input.py with the simulation
 directory as its working directory. It sets OPENEMS_INSTALL_PATH and prepends

@@ -212,8 +212,8 @@ VARS = {
     "GETDP_BIN": r"%GETDP_ROOT%\Windows",
 
     # ===== FDTD / openEMS =====
-    "FDTD_ROOT": r"%OPENTWIN_THIRDPARTY_ROOT%\openEMS\openEMS_v0.0.36",
-    "FDTD_INC": r"%OPENTWIN_THIRDPARTY_ROOT%\openEMS\openEMS_v0.0.36\include",
+    "FDTD_ROOT": r"%OPENTWIN_THIRDPARTY_ROOT%\openEMS\openEMS_v0.37.0",
+    "FDTD_INC": r"%OPENTWIN_THIRDPARTY_ROOT%\openEMS\openEMS_v0.37.0\include",
     "FDTD_BIN": r"%FDTD_ROOT%",
 
     # ===== tinyxml2 =====
