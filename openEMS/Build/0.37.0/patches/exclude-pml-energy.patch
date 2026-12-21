@@ -1,0 +1,124 @@
+--- a/openems.h
++++ b/openems.h
+@@ -149,6 +149,7 @@
+ 	bool m_DumpStats;
+ 	bool m_debugBox, m_debugPEC, m_no_simulation;
+ 	bool m_exactEndCriteria;
++	bool m_excludePMLEnergy = false;
+ 
+ 	double endCrit;
+ 	int m_OverSampling;
+--- a/openems.cpp
++++ b/openems.cpp
+@@ -300,6 +300,11 @@
+ 			),
+ 			"dump simulation statistics to '" OPENEMS_RUN_STAT_FILE
+ 			"' and '" OPENEMS_STAT_FILE "'"
++		)
++		(
++			"exclude-pml-energy",
++			po::bool_switch(&m_excludePMLEnergy),
++			"exclude the PML cells from the Cartesian energy stop criterion"
+ 		)
+ 		(
+ 			"exact-endcriteria",
+@@ -1445,7 +1450,18 @@
+ 	Signal::SetupHandlerForSIGINT(SIGNAL_EXIT_GRACEFUL);
+ 
+ 	//special handling of a field processing, needed to realize the end criteria...
+-	ProcessFields* ProcField = new ProcessFields(NewEngineInterface());
++	Engine_Interface_FDTD* energyInterface = NewEngineInterface();
++	if (m_excludePMLEnergy && !CylinderCoords && !Eng_Ext_SSD)
++	{
++		for (int face=0; face<6; ++face)
++		{
++			const int size = Get_PML_Size(face);
++			if (size>0)
++				energyInterface->SetEnergyMargin(face, size);
++		}
++		cout << "Energy estimate excludes Cartesian PML cells." << endl;
++	}
++	ProcessFields* ProcField = new ProcessFields(energyInterface);
+ 	PA->AddProcessing(ProcField);
+ 	double maxE=0,currE=0;
+ 
+--- a/FDTD/engine_interface_fdtd.h
++++ b/FDTD/engine_interface_fdtd.h
+@@ -53,8 +53,18 @@
+ 	virtual unsigned int GetNumberOfTimesteps() const {return m_Eng->GetNumberOfTimesteps();}
+ 
+ 	virtual double CalcFastEnergy() const;
++	void SetEnergyMargin(unsigned int face, unsigned int cells)
++	{
++		if (face<6 && cells)
++		{
++			m_energyMargin[face] = cells;
++			m_restrictEnergy = true;
++		}
++	}
+ 
+ protected:
++	unsigned int m_energyMargin[6] = {};
++	bool m_restrictEnergy = false;
+ 	Operator* m_Op;
+ 	Engine* m_Eng;
+ 
+--- a/FDTD/engine_interface_fdtd.cpp
++++ b/FDTD/engine_interface_fdtd.cpp
+@@ -270,14 +270,21 @@
+ 	double E_energy=0.0;
+ 	double H_energy=0.0;
+ 
+-	unsigned int pos[3];
++	unsigned int pos[3], end[3];
++	for (unsigned int n=0; n<3; ++n)
++	{
++		const unsigned int cells = m_Op->GetNumberOfLines(n)-1;
++		if (m_energyMargin[2*n+1]>=cells || m_energyMargin[2*n]>=cells-m_energyMargin[2*n+1])
++			throw std::runtime_error("No interior cells for the energy estimate");
++		end[n] = cells-m_energyMargin[2*n+1];
++	}
+ 	if (m_Eng->GetType()==Engine::BASIC)
+ 	{
+-		for (pos[0]=0; pos[0]<m_Op->GetNumberOfLines(0)-1; ++pos[0])
+-		{
+-			for (pos[1]=0; pos[1]<m_Op->GetNumberOfLines(1)-1; ++pos[1])
+-			{
+-				for (pos[2]=0; pos[2]<m_Op->GetNumberOfLines(2)-1; ++pos[2])
++		for (pos[0]=m_energyMargin[0]; pos[0]<end[0]; ++pos[0])
++		{
++			for (pos[1]=m_energyMargin[2]; pos[1]<end[1]; ++pos[1])
++			{
++				for (pos[2]=m_energyMargin[4]; pos[2]<end[2]; ++pos[2])
+ 				{
+ 					E_energy+=m_Eng->Engine::GetVolt(0,pos[0],pos[1],pos[2]) * m_Eng->Engine::GetVolt(0,pos[0],pos[1],pos[2]);
+ 					E_energy+=m_Eng->Engine::GetVolt(1,pos[0],pos[1],pos[2]) * m_Eng->Engine::GetVolt(1,pos[0],pos[1],pos[2]);
+@@ -292,11 +299,11 @@
+ 	}
+ 	else
+ 	{
+-		for (pos[0]=0; pos[0]<m_Op->GetNumberOfLines(0)-1; ++pos[0])
+-		{
+-			for (pos[1]=0; pos[1]<m_Op->GetNumberOfLines(1)-1; ++pos[1])
+-			{
+-				for (pos[2]=0; pos[2]<m_Op->GetNumberOfLines(2)-1; ++pos[2])
++		for (pos[0]=m_energyMargin[0]; pos[0]<end[0]; ++pos[0])
++		{
++			for (pos[1]=m_energyMargin[2]; pos[1]<end[1]; ++pos[1])
++			{
++				for (pos[2]=m_energyMargin[4]; pos[2]<end[2]; ++pos[2])
+ 				{
+ 					E_energy+=m_Eng->GetVolt(0,pos[0],pos[1],pos[2]) * m_Eng->GetVolt(0,pos[0],pos[1],pos[2]);
+ 					E_energy+=m_Eng->GetVolt(1,pos[0],pos[1],pos[2]) * m_Eng->GetVolt(1,pos[0],pos[1],pos[2]);
+--- a/FDTD/engine_interface_sse_fdtd.cpp
++++ b/FDTD/engine_interface_sse_fdtd.cpp
+@@ -42,7 +42,8 @@
+ 	f4vector H_energy;
+ 	H_energy = E_energy;
+ 
+-	if (m_Eng_SSE->GetType()!=Engine::SSE)
++	// Scalar access respects arbitrary margins, including partial SIMD vectors.
++	if (m_restrictEnergy || m_Eng_SSE->GetType()!=Engine::SSE)
+ 		return Engine_Interface_FDTD::CalcFastEnergy();
+ 
+ 	unsigned int pos[3];

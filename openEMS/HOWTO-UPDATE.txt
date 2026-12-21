@@ -4,6 +4,12 @@ Updating openEMS for OpenTwin (Windows x64)
 OpenEMSService runs its own interpreter from openEMSSolver. Updates are
 independent of the Python version used by OpenTwin's PythonExecution service.
 
+OpenTwin uses a modified solver DLL for Cartesian PML energy checks.
+For version 0.37.0 follow Build/0.37.0/HOWTO-BUILD.txt and run
+build.bat install after extracting the vendor distribution and before
+deploying it. For newer releases verify support for --exclude-pml-energy
+or port the patch first. Preserve the upstream files for rollback.
+
 1. Copy the native distribution
 -------------------------------
 Download the MSVC x64 ZIP from https://github.com/thliebig/openEMS-Project/releases

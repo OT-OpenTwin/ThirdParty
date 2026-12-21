@@ -1,0 +1,65 @@
+openEMS 0.37.0-ot1 for OpenTwin (Windows x64)
+=============================================
+
+Build and installation
+----------------------
+Use an ordinary command prompt in ThirdParty\openEMS\Build\0.37.0 with
+Visual Studio 2022 (Desktop C++, x64, Windows SDK, bundled CMake >= 3.26
+and Ninja) and Git on PATH. The build is offline and always Release /MD,
+also for the Debug OpenEMSService and the private Release Python runtime.
+
+  build.bat
+      Verify the archived sources, apply the patch, compile static HDF5
+      and openEMS.dll and stage the changed files under work\stage.
+  build.bat install
+      Also install this overlay into ..\..\openEMS_v0.37.0.
+
+The installed directory must already contain the MSVC vendor distribution
+with CSXCAD 0.7.0 and fparser headers, import libraries and runtime DLLs.
+Only the solver DLL and its SDK files are rebuilt. Python wheels, CSXCAD,
+fparser, nf2ff and the GUI remain the upstream versions. work is disposable
+and ignored. For a fresh build use a new checkout or rename work first,
+especially after changing a patch, toolchain or source version.
+
+The solver uses the ThirdParty Boost 1.86 static libraries, VTK 9.0.3
+Release DLLs and static zlib 1.4 with HDF5 2.2.0 (Deflate enabled, SZIP
+disabled). The vendor VTK 9.3 and Boost 1.91 files stay alongside them
+for the original components. Do not copy just openEMS.dll. Keep the
+versioned VTK dependencies and licenses/OpenTwin with the solver.
+
+Deployment and test
+-------------------
+OpenTwin Scripts/DeploymentManifest.py copies the complete installed tree
+to Deployment/openEMSSolver. For a targeted refresh after building the
+Release OpenEMSService, copy work/stage recursively over that directory
+and update Deployment/OpenEMSService.dll from the Release build.
+Run test.bat RELEASE and test.bat DEBUG in Services/OpenEMSService.
+Check the Excitation.RectangularGuide test and the solver banner.
+The native option --exclude-pml-energy is exposed to Python through
+FDTD.Run(..., exclude_pml_energy=True). It is off by default outside
+OpenTwin. Only Cartesian transient energy estimates omit PML cells.
+The scalar estimate handles non-aligned SIMD margins. Field updates,
+absorber coefficients, sources and probe sampling are unchanged.
+
+Rollback
+--------
+Disable the exclude_pml_energy argument in the matching OpenEMSService
+and rebuild it before returning to stock. Restore original/openEMS.dll,
+original/openEMS.lib and original/openems.h to the package root, lib and
+include/openEMS respectively. Refresh the deployment and repeat the tests.
+The stock openEMS.dll SHA256 is
+CCB8CB6C649CFFB403F6F9CFDC9B0817A9C7CEA9576DAFF9D64C8B0FDDC99BD2.
+
+Source provenance
+-----------------
+The archive files are unmodified. SHA256 digests are in prepare.cmake.
+Keep the source archives, build instructions, patches and licenses together
+with this build when providing corresponding source.
+
+openems.tar.gz  https://codeload.github.com/thliebig/openEMS/tar.gz/refs/tags/v0.37.0
+hdf.tar.gz      https://codeload.github.com/HDFGroup/hdf5/tar.gz/refs/tags/2.2.0
+tiny.tar.gz     https://downloads.sourceforge.net/project/tinyxml/tinyxml/2.6.2/tinyxml_2_6_2.tar.gz
+
+For another upstream version, review the native energy estimator and the
+SSE dispatch before porting the patch. Check the ABI against the new wheels
+and keep the stock binaries for that version separate from this backup.
