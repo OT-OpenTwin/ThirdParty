@@ -1,0 +1,30 @@
+--- a/openems.cpp
++++ b/openems.cpp
+@@ -42,6 +42,7 @@
+ #include "Common/processcurrent.h"
+ #include "Common/processfieldprobe.h"
+ #include "Common/processmodematch.h"
++#include "ProcessFitProjection.h"
+ #include "Common/processfields_td.h"
+ #include "Common/processfields_fd.h"
+ #include "Common/processfields_sar.h"
+@@ -560,6 +561,10 @@
+ 					proc = new ProcessFieldProbe(NewEngineInterface(),0);
+ 				else if (pb->GetProbeType()==3)
+ 					proc = new ProcessFieldProbe(NewEngineInterface(),1);
++				else if (pb->GetProbeType()==12 || pb->GetProbeType()==13)
++				{
++					proc = new ProcessFitProjection(NewEngineInterface(), pb->GetProbeType()==13, pb->GetModeFile());
++				}
+ 				else if ((pb->GetProbeType()==10) || (pb->GetProbeType()==11))
+ 				{
+ 					ProcessModeMatch* pmm = new ProcessModeMatch(NewEngineInterface());
+@@ -588,7 +593,7 @@
+ 					proc->SetDualTime(true);
+ 					proc->SetDualMesh(true);
+ 				}
+-				if (pb->GetProbeType()==11)
++				if (pb->GetProbeType()==11 || pb->GetProbeType()==13)
+ 					proc->SetDualTime(true);
+ 				// an explicit per-box override applies to both TD and FD; absent that, TD keeps the
+ 				// global OverSampling default while FD defaults to 1 (plain Nyquist rate) so existing

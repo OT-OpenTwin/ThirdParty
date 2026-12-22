@@ -1,0 +1,47 @@
+--- a/openems.cpp
++++ b/openems.cpp
+@@ -60,6 +60,11 @@
+ using namespace std;
+ namespace po = boost::program_options;
+ 
++static const char* const energyMargins[] = {
++	"energy-margin-xmin", "energy-margin-xmax", "energy-margin-ymin",
++	"energy-margin-ymax", "energy-margin-zmin", "energy-margin-zmax"
++};
++
+ double CalcDiffTime(timeval t1, timeval t2)
+ {
+ 	double s_diff = t1.tv_sec - t2.tv_sec;
+@@ -323,6 +328,10 @@
+ 			"timestep regardless of machine speed/load; costs performance, useful "
+ 			"mainly for engine/code verification"
+ 		);
++
++	for (const char* key : energyMargins)
++		optdesc.add_options()(key, po::value<unsigned int>(),
++			"total Cartesian cells omitted from the energy estimate at this boundary, including PML");
+ 
+ 	// register our supported options to g_settings
+ 	// see commands in tools/global.h
+@@ -1470,6 +1479,21 @@
+ 	PA->AddProcessing(ProcField);
+ 	double maxE=0,currE=0;
+ 
++	// Artificial port extensions contain the PML. Margins are total depths,
++	// not additional offsets. Keep the existing PML exclusion as a minimum.
++	if (!CylinderCoords && !Eng_Ext_SSD)
++	{
++		for (int face=0; face<6; ++face)
++		{
++			const char* key = energyMargins[face];
++			if (!g_settings.hasOption(key)) continue;
++			unsigned int depth = g_settings.getOption(key).as<unsigned int>();
++			const int pml = m_excludePMLEnergy ? Get_PML_Size(face) : 0;
++			if (pml>0 && depth<static_cast<unsigned int>(pml)) depth = pml;
++			energyInterface->SetEnergyMargin(face, depth);
++		}
++	}
++
+ 	//init processings
+ 	PA->InitAll();
+ 

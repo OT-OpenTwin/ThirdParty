@@ -13,8 +13,8 @@ foreach(part tools FDTD FDTD/extensions Common)
 endforeach()
 add_library(openEMS SHARED ${SOURCES} work/tinyxml/tinyxml.cpp work/tinyxml/tinyxmlerror.cpp
     work/tinyxml/tinyxmlparser.cpp work/tinyxml/tinystr.cpp)
-target_compile_definitions(openEMS PRIVATE TIXML_USE_STL BUILD_OPENEMS_LIB GIT_VERSION="v0.37.0-ot1" _CRT_SECURE_NO_WARNINGS)
-target_include_directories(openEMS PRIVATE "${R}" "${D}/include" "${D}/include/CSXCAD" work/tinyxml work/sdk/include "${B}")
+target_compile_definitions(openEMS PRIVATE TIXML_USE_STL BUILD_OPENEMS_LIB GIT_VERSION="v0.37.0-ot3" _CRT_SECURE_NO_WARNINGS)
+target_include_directories(openEMS PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${R}" "${D}/include" "${D}/include/CSXCAD" work/tinyxml work/sdk/include "${B}")
 foreach(part Common/Core Common/DataModel Common/ExecutionModel Common/Math Common/System Common/Misc
         Common/Transforms IO/XML IO/XMLParser IO/Core IO/Legacy Utilities/KWIML Utilities/KWSys ThirdParty/kissfft)
     target_include_directories(openEMS PRIVATE "${V}/${part}" "${V}/build_Win64/${part}")

@@ -1,4 +1,4 @@
-openEMS 0.37.0-ot1 for OpenTwin (Windows x64)
+openEMS 0.37.0-ot3 for OpenTwin (Windows x64)
 =============================================
 
 Build and installation
@@ -9,7 +9,7 @@ and Ninja) and Git on PATH. The build is offline and always Release /MD,
 also for the Debug OpenEMSService and the private Release Python runtime.
 
   build.bat
-      Verify the archived sources, apply the patch, compile static HDF5
+      Verify the archived sources, apply all patches, compile static HDF5
       and openEMS.dll and stage the changed files under work\stage.
   build.bat install
       Also install this overlay into ..\..\openEMS_v0.37.0.
@@ -38,12 +38,32 @@ Check the Excitation.RectangularGuide test and the solver banner.
 The native option --exclude-pml-energy is exposed to Python through
 FDTD.Run(..., exclude_pml_energy=True). It is off by default outside
 OpenTwin. Only Cartesian transient energy estimates omit PML cells.
+The optional energy_margin_xmin, energy_margin_xmax, energy_margin_ymin,
+energy_margin_ymax, energy_margin_zmin and energy_margin_zmax keywords
+set total excluded cells per face, including any PML. Pass decimal strings
+to avoid the Python wrapper treating integer 1 as a flag. Keep the PML
+exclusion enabled to retain its minimum depth on all other faces.
 The scalar estimate handles non-aligned SIMD margins. Field updates,
 absorber coefficients, sources and probe sampling are unchanged.
 
+FIT modal port probes
+---------------------
+Keep ProcessFitProjection.h with the patches. Types 12 and 13 are
+OpenTwin extensions. Stock probes 10 and 11 retain their behaviour.
+For an interior Cartesian plane with cyclic transverse axes u,v, set
+the mode file to the complementary real 1 W profile in global mesh
+coordinates. Probe 12 integrates E x H_mode and probe 13 integrates
+E_mode x H, both with the peak phasor factor 1/2. Current direction
+uses the probe weight. Do not select dual mesh for the probe box.
+Only the H time is dual. Its two adjacent axial samples are averaged.
+The service applies the two half-cell phase corrections and normalizes
+by the power on the same complete transverse edge pairs.
+Run PortModeFields tests with the matching OpenEMSService and DLL.
+
 Rollback
 --------
-Disable the exclude_pml_energy argument in the matching OpenEMSService
+Revert the FIT probe selection and power calibration. Disable the
+exclude_pml_energy and energy_margin_* arguments in OpenEMSService
 and rebuild it before returning to stock. Restore original/openEMS.dll,
 original/openEMS.lib and original/openems.h to the package root, lib and
 include/openEMS respectively. Refresh the deployment and repeat the tests.
