@@ -87,8 +87,8 @@ VARS = {
     "R_JSON_INCR": r"%R_JSON_ROOT%\include",
 
     # ===== Gmsh =====
-    "GMSH_ROOT_INC": r"%OPENTWIN_THIRDPARTY_ROOT%\gmsh\gmsh-4.13.1\api",
-    "GMSH_ROOT_BIN": r"%OPENTWIN_THIRDPARTY_ROOT%\gmsh\gmsh-4.13.1\build_win64\Release",
+    "GMSH_ROOT_INC": r"%OPENTWIN_THIRDPARTY_ROOT%\gmsh\gmsh-5.0.0\api",
+    "GMSH_ROOT_BIN": r"%OPENTWIN_THIRDPARTY_ROOT%\gmsh\gmsh-5.0.0\bin",
 
     # ===== MongoDb =====
     "MONGO_C_ROOT": r"%OPENTWIN_THIRDPARTY_ROOT%\MongoDb\mongo-c-driver-1.27.3\x64",

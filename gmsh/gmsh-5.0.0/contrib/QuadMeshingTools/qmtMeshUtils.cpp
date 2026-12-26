@@ -1,0 +1,993 @@
+// Gmsh - Copyright (C) 1997-2020 C. Geuzaine, J.-F. Remacle
+//
+// See the LICENSE.txt file in the Gmsh root directory for license information.
+// Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
+//
+// Author: Maxence Reberol
+
+#include "qmtMeshUtils.h"
+
+/* System includes */
+#include <vector>
+#include <array>
+#include <unordered_map>
+#include <unordered_set>
+#include <cstdint>
+#include <fstream>
+#include <cmath>
+#include <algorithm>
+#include <queue>
+
+/* Gmsh includes */
+#include "GmshMessage.h"
+#include "OS.h"
+#include "GVertex.h"
+#include "GEdge.h"
+#include "GFace.h"
+#include "GModel.h"
+#include "MVertex.h"
+#include "MLine.h"
+#include "MTriangle.h"
+#include "MQuadrangle.h"
+#include "MHexahedron.h"
+#include "MTetrahedron.h"
+#include "MPrism.h"
+#include "MPyramid.h"
+#include "robin_hood.h"
+#include "meshOctreeLibOL.h"
+#include "BackgroundMesh.h"
+
+/* QuadMeshingTools includes */
+#include "cppUtils.h"
+#include "arrayGeometry.h"
+#include "row_echelon_integer.hpp"
+
+using namespace CppUtils;
+using std::unordered_map;
+using std::unordered_set;
+using std::vector;
+
+std::vector<GFace *> model_faces(const GModel *gm)
+{
+  std::vector<GFace *> faces;
+  for(GModel::fiter it = gm->firstFace(); it != gm->lastFace(); ++it) {
+    faces.push_back(*it);
+  }
+  return faces;
+}
+
+std::vector<GEdge *> face_edges(const GFace *gf)
+{
+  std::vector<GEdge *> edges;
+  for(GEdge *ge : gf->edges()) { edges.push_back(ge); }
+  GFace *gfc = const_cast<GFace *>(gf);
+  for(GEdge *ge : gfc->embeddedEdges()) { edges.push_back(ge); }
+  sort_unique(edges);
+  return edges;
+}
+
+std::vector<GEdge *> model_edges(const GModel *gm)
+{
+  std::vector<GEdge *> edges;
+  std::vector<GFace *> faces = model_faces(gm);
+  for(GFace *gf : faces) append(edges, face_edges(gf));
+  sort_unique(edges);
+  return edges;
+}
+
+bool haveNiceParametrization(GFace *gf)
+{
+  if(!gf->haveParametrization()) return false;
+  if(gf->geomType() == GFace::GeomType::Sphere) return false;
+  if(gf->periodic(0) || gf->periodic(1)) return false;
+
+  return true;
+}
+
+bool buildVertexToVertexMap(
+  const std::vector<MTriangle *> &triangles,
+  VertexToVertexMap& v2v)
+{
+  v2v.clear();
+
+  size_t N = 3;
+  for(MTriangle *f : triangles) {
+    for(size_t le = 0; le < N; ++le) {
+      MVertex *v1 = f->getVertex(le);
+      MVertex *v2 = f->getVertex((le + 1) % N);
+      v2v[v1].push_back(v2);
+      v2v[v2].push_back(v1);
+    }
+  }
+  for(auto &kv : v2v) { sort_unique(kv.second, MVertexPtrLessThan()); }
+
+  return true;
+}
+
+bool buildVertexToVertexMap(
+  const std::vector<MElement *> &elements,
+  VertexToVertexMap& v2v)
+{
+  v2v.clear();
+  for(size_t i = 0; i < elements.size(); ++i) {
+    size_t N = elements[i]->getNumVertices();
+    for(size_t le = 0; le < N; ++le) {
+      MVertex *v1 = elements[i]->getVertex(le);
+      MVertex *v2 = elements[i]->getVertex((le + 1) % N);
+      v2v[v1].push_back(v2);
+      v2v[v2].push_back(v1);
+    }
+  }
+  for(auto &kv : v2v) { sort_unique(kv.second, MVertexPtrLessThan()); }
+  return true;
+}
+
+bool buildBoundary(const std::vector<MElement *> &elements,
+                   std::vector<MVertex *> &bnd)
+{
+  std::vector<MEdge> eds, veds;
+
+  for(MElement *e : elements) {
+    for(size_t j = 0; j < (size_t)e->getNumEdges(); j++) {
+      eds.push_back(e->getEdge(j));
+    }
+  }
+
+  MEdgeLessThan melt;
+  std::sort(eds.begin(), eds.end(), melt);
+  for(size_t i = 0; i < eds.size(); i++) {
+    if(i != eds.size() - 1 && eds[i] == eds[i + 1])
+      i++;
+    else
+      veds.push_back(eds[i]);
+  }
+
+  std::vector<std::vector<MVertex *> > vsorted;
+  bool oks = SortEdgeConsecutive(veds, vsorted);
+  if(!oks) { return false; }
+  if(vsorted.empty()) { return false; }
+  else if(vsorted.size() > 1) {
+    Msg::Debug("buildBoundary(): %li loops instead of one\n", vsorted.size());
+    return false;
+  }
+
+  /* Reverse vertices if necessary, to keep coherent with elements orientation
+   */
+  {
+    MEdge e = veds[0];
+    MVertex *v1 = e.getVertex(0);
+    MVertex *v2 = e.getVertex(1);
+    auto it = std::find(vsorted[0].begin(), vsorted[0].end(), v1);
+    if(it == vsorted[0].end()) {
+      Msg::Error("buildBoundary(): vertex not found in sorted vertices, weird");
+      return false;
+    }
+    size_t i = it - vsorted[0].begin();
+    size_t i_next = (i + 1) % vsorted[0].size();
+    size_t i_prev = (i - 1 + vsorted[0].size()) % vsorted[0].size();
+    if(vsorted[0][i_next] == v2) {
+      // good ordering
+    }
+    else if(vsorted[0][i_prev] == v2) { // apply reverse
+      std::reverse(vsorted[0].begin(), vsorted[0].end());
+    }
+    else {
+      Msg::Error("buildBoundary(): second vertex not found in adjacent sorted "
+                 "vertices, weird");
+      return false;
+    }
+  }
+  bnd = vsorted[0];
+  return true;
+}
+
+
+struct as2Hash {
+  size_t operator()(std::array<size_t, 2> p) const noexcept
+  {
+    return size_t(p[0]) << 32 | p[1];
+  }
+};
+
+bool patchIsTopologicallyValid(const GFaceMeshPatch &patch)
+{
+  std::unordered_map<std::array<size_t, 2>, size_t, as2Hash> edgeVal;
+  for(MElement *f : patch.elements) {
+    size_t n = f->getNumVertices();
+    for(size_t lv = 0; lv < n; ++lv) {
+      MVertex *v = f->getVertex(lv);
+      MVertex *v2 = f->getVertex((lv + 1) % n);
+      if(v->getNum() < v2->getNum()) {
+        std::array<size_t, 2> vpair = {v->getNum(), v2->getNum()};
+        edgeVal[vpair] += 1;
+      }
+      else {
+        std::array<size_t, 2> vpair = {v2->getNum(), v->getNum()};
+        edgeVal[vpair] += 1;
+      }
+    }
+  }
+
+  for(auto &kv : edgeVal) {
+    if(kv.second > 2) {
+      Msg::Debug(
+        "patchIsTopologicallyValid | edge (%i,%i) non manifold, valence =  %i",
+        kv.first[0], kv.first[1], kv.second);
+      return false;
+    }
+  }
+
+  return true;
+}
+
+bool GFaceMeshDiff::execute(bool verifyPatchTopology)
+{
+  if(gf != before.gf || gf != after.gf) return false;
+  if(after.elements.size() == 0) return false;
+  if(this->done) return false;
+  if(verifyPatchTopology) {
+    bool ok = patchIsTopologicallyValid(after);
+    if(!ok) return false;
+  }
+  if(before.bdrVertices.size() != after.bdrVertices.size()) {
+    Msg::Error("GFaceMeshDiff::execute(): different boundary size "
+               "before/after, should not happen");
+    return false;
+  }
+
+  /* Replace the interior vertices */
+  while(before.intVertices.size() > 0) {
+    MVertex *ov = before.intVertices.back();
+    before.intVertices.pop_back();
+    auto it = std::find(gf->mesh_vertices.begin(), gf->mesh_vertices.end(), ov);
+    if(it == gf->mesh_vertices.end()) {
+      Msg::Error(
+        "GFaceMeshDiff::execute(): vertex %li (entity dim=%i) not found in "
+        "gf->mesh_vertices (size %li), should NEVER happen, memory corrupted",
+        ov->getNum(), ov->onWhat()->dim(), gf->mesh_vertices.size());
+      return false;
+    }
+    if(after.intVertices.size() > 0) {
+      /* Replace old vertex by new one, in place */
+      MVertex *nv = after.intVertices.back();
+      after.intVertices.pop_back();
+
+      size_t pos = it - gf->mesh_vertices.begin();
+      gf->mesh_vertices[pos] = nv;
+    }
+    else {
+      /* Remove element from vector */
+      it = gf->mesh_vertices.erase(it);
+    }
+    delete ov;
+  }
+
+  /* Append remaining vertices */
+  while(after.intVertices.size() > 0) {
+    MVertex *nv = after.intVertices.back();
+    after.intVertices.pop_back();
+    gf->addMeshVertex(nv);
+  }
+
+  /* Replace the elements */
+  while(before.elements.size() > 0) {
+    MElement *oe = before.elements.back();
+    before.elements.pop_back();
+    MQuadrangle *oq = dynamic_cast<MQuadrangle *>(oe);
+    MTriangle *ot = dynamic_cast<MTriangle *>(oe);
+    if(oq != nullptr) {
+      auto it = std::find(gf->quadrangles.begin(), gf->quadrangles.end(), oq);
+      if(it == gf->quadrangles.end()) {
+        Msg::Error("GFaceMeshDiff::execute(): quad not found in "
+                   "gf->quadrangles, should NEVER happen, memory corrupted");
+        return false;
+      }
+      if(after.elements.size() > 0) {
+        /* Replace old quad by new one, in place */
+        MQuadrangle *nq = dynamic_cast<MQuadrangle *>(after.elements.back());
+        if(nq != nullptr) {
+          after.elements.pop_back();
+
+          size_t pos = it - gf->quadrangles.begin();
+          gf->quadrangles[pos] = nq;
+        }
+        else {
+          it = gf->quadrangles.erase(it);
+        }
+      }
+      else {
+        it = gf->quadrangles.erase(it);
+      }
+      delete oq;
+    }
+    else if(ot != nullptr) {
+      auto it = std::find(gf->triangles.begin(), gf->triangles.end(), ot);
+      if(it == gf->triangles.end()) {
+        Msg::Error("GFaceMeshDiff::execute(): quad not found in gf->triangles, "
+                   "should NEVER happen, memory corrupted");
+        return false;
+      }
+      if(after.elements.size() > 0) {
+        /* Replace old triangle by new one, in place */
+        MTriangle *nt = dynamic_cast<MTriangle *>(after.elements.back());
+        if(nt != nullptr) {
+          after.elements.pop_back();
+
+          size_t pos = it - gf->triangles.begin();
+          gf->triangles[pos] = nt;
+        }
+        else {
+          it = gf->triangles.erase(it);
+        }
+      }
+      else {
+        it = gf->triangles.erase(it);
+      }
+      delete ot;
+    }
+    else {
+      Msg::Error("GFaceMeshDiff::execute(): element is not MQuadrangle and not "
+                 "MTriangle, should NEVER happen, memory corrupted");
+      return false;
+    }
+  }
+  /* Append remaining elements */
+  while(after.elements.size() > 0) {
+    MElement *ne = after.elements.back();
+    after.elements.pop_back();
+    gf->addElement(ne);
+  }
+
+  this->done = true;
+
+  return true;
+}
+
+GFaceMeshDiff::~GFaceMeshDiff()
+{
+  if(done) {
+    /* execute() should have already cleared these vectors, just doing by
+     * security */
+    for(MVertex *v : before.intVertices)
+      if(v != nullptr) {
+        delete v;
+        v = nullptr;
+      }
+    for(MElement *e : before.elements)
+      if(e != nullptr) {
+        delete e;
+        e = nullptr;
+      }
+  }
+  else {
+    for(MVertex *v : after.intVertices)
+      if(v != nullptr) {
+        delete v;
+        v = nullptr;
+      }
+    for(MElement *e : after.elements)
+      if(e != nullptr) {
+        delete e;
+        e = nullptr;
+      }
+  }
+}
+
+PatchGeometryBackup::PatchGeometryBackup(GFaceMeshPatch &p,
+                                         bool includeBoundary)
+{
+  for(MVertex *v : p.intVertices) {
+    SPoint2 uv(DBL_MAX, DBL_MAX);
+    GFace *gf = dynamic_cast<GFace *>(v->onWhat());
+    if(gf != nullptr) {
+      MFaceVertex *mfv = dynamic_cast<MFaceVertex *>(v);
+      if(mfv != nullptr) {
+        mfv->getParameter(0, uv.data()[0]);
+        mfv->getParameter(1, uv.data()[1]);
+      }
+    }
+    old[v] = {uv, v->point()};
+  }
+  if(includeBoundary) {
+    for(std::vector<MVertex *> &bdr : p.bdrVertices) {
+      for(MVertex *v : bdr) {
+        SPoint2 uv(DBL_MAX, DBL_MAX);
+        GFace *gf = dynamic_cast<GFace *>(v->onWhat());
+        if(gf != nullptr) {
+          MFaceVertex *mfv = dynamic_cast<MFaceVertex *>(v);
+          if(mfv != nullptr) {
+            mfv->getParameter(0, uv.data()[0]);
+            mfv->getParameter(1, uv.data()[1]);
+          }
+        }
+        old[v] = {uv, v->point()};
+      }
+    }
+  }
+}
+
+bool PatchGeometryBackup::restore()
+{
+  for(auto &kv : old) {
+    MVertex *v = kv.first;
+    SPoint2 uv = kv.second.first;
+    SPoint3 pt = kv.second.second;
+    if(uv.x() != DBL_MAX) {
+      v->setParameter(0, uv.x());
+      v->setParameter(1, uv.y());
+    }
+    v->setXYZ(pt.x(), pt.y(), pt.z());
+  }
+  return true;
+}
+
+MVertex *centerOfElements(const std::vector<MElement *> &elements)
+{
+  if(elements.size() == 0) return NULL;
+
+  std::map<std::array<MVertex *, 2>, size_t> vPairCount;
+  unordered_map<MVertex *, unordered_set<MVertex *> > v2v;
+  for(MElement *f : elements) {
+    size_t N = f->getNumEdges();
+    for(size_t le = 0; le < N; ++le) {
+      MVertex *v1 = f->getVertex(le);
+      MVertex *v2 = f->getVertex((le + 1) % N);
+      v2v[v1].insert(v2);
+      v2v[v2].insert(v1);
+      std::array<MVertex *, 2> vPair = {v1, v2};
+      if(v2 < v1) { vPair = {v2, v1}; }
+      vPairCount[vPair] += 1;
+    }
+  }
+
+  /* Init from boundary */
+  unordered_map<MVertex *, double> dist;
+  std::priority_queue<std::pair<double, MVertex *>,
+                      std::vector<std::pair<double, MVertex *> >,
+                      std::greater<std::pair<double, MVertex *> > >
+    Q;
+  for(const auto &kv : vPairCount)
+    if(kv.second == 1) {
+      dist[kv.first[0]] = 0.;
+      dist[kv.first[1]] = 0.;
+      Q.push({0., kv.first[0]});
+      Q.push({0., kv.first[1]});
+    }
+
+  /* Dijkstra propagation */
+  while(Q.size() > 0) {
+    MVertex *v = Q.top().second;
+    double cdist = Q.top().first;
+    Q.pop();
+    for(MVertex *v2 : v2v[v]) {
+      double w_ij = v->distance(v2);
+      auto it = dist.find(v2);
+      if(it == dist.end() || cdist + w_ij < it->second) {
+        double new_dist = cdist + w_ij;
+        dist[v2] = cdist + w_ij;
+        Q.push({new_dist, v2});
+      }
+    }
+  }
+
+  double dmax = 0.;
+  MVertex *center = NULL;
+  for(const auto &kv : dist) {
+    if(kv.second > dmax) {
+      dmax = kv.second;
+      center = kv.first;
+    }
+  }
+  return center;
+}
+
+bool setVertexGFaceUV(GFace *gf, MVertex *v, double uv[2])
+{
+  bool onGf = (dynamic_cast<GFace *>(v->onWhat()) == gf);
+  if(onGf) {
+    v->getParameter(0, uv[0]);
+    v->getParameter(1, uv[1]);
+    return true;
+  }
+  else {
+    GEdge *ge = dynamic_cast<GEdge *>(v->onWhat());
+    if(ge != NULL) {
+      double t;
+      v->getParameter(0, t);
+      SPoint2 uvp = ge->reparamOnFace(gf, t, -1);
+      uv[0] = uvp.x();
+      uv[1] = uvp.y();
+      return true;
+    }
+    else {
+      GVertex *gv = dynamic_cast<GVertex *>(v->onWhat());
+      if(gv != NULL) {
+        SPoint2 uvp = gv->reparamOnFace(gf, 0);
+        uv[0] = uvp.x();
+        uv[1] = uvp.y();
+        return true;
+      }
+    }
+  }
+  uv[0] = 0.;
+  uv[1] = 0.;
+  return false;
+}
+
+bool orientElementsAccordingToBoundarySegment(MVertex *a, MVertex *b,
+                                              std::vector<MElement *> &elements)
+{
+  int reorient = 0;
+  for(MElement *e : elements) {
+    size_t n = e->getNumVertices();
+    for(size_t lv = 0; lv < n; ++lv) {
+      MVertex *v0 = e->getVertex(lv);
+      MVertex *v1 = e->getVertex((lv + 1) % n);
+      if(v0 == a && v1 == b) {
+        reorient = -1;
+        break;
+      }
+      else if(v0 == b && v1 == a) {
+        reorient = 1;
+        break;
+      }
+    }
+    if(reorient != 0) break;
+  }
+  if(reorient == 1) {
+    for(MElement *e : elements) { e->reverse(); }
+  }
+  else if(reorient == 0) {
+    Msg::Error("orientElementsAccordingToBoundarySegment: bdr quad edge not "
+               "found, weird");
+    return false;
+  }
+  return true;
+}
+
+void getAllParametersWithPeriodJump(MVertex *v, GFace *gf,
+                                    std::vector<SPoint2> &params)
+{
+  params.clear();
+
+  if(gf->geomType() == GEntity::DiscreteSurface) {
+    params.push_back(gf->parFromPoint(SPoint3(v->x(), v->y(), v->z())));
+    return;
+  }
+
+  if(v->onWhat()->dim() == 0) {
+    GVertex *gv = (GVertex *)v->onWhat();
+    std::vector<GEdge *> const &ed = gv->edges();
+    bool seam = false;
+    for(auto it = ed.begin(); it != ed.end(); it++) {
+      if((*it)->isSeam(gf)) {
+        Range<double> range = (*it)->parBounds(0);
+        if(gv == (*it)->getBeginVertex()) {
+          params.push_back((*it)->reparamOnFace(gf, range.low(), -1));
+          params.push_back((*it)->reparamOnFace(gf, range.low(), 1));
+        }
+        if(gv == (*it)->getEndVertex()) {
+          params.push_back((*it)->reparamOnFace(gf, range.high(), -1));
+          params.push_back((*it)->reparamOnFace(gf, range.high(), 1));
+        }
+        if(gv != (*it)->getBeginVertex() && gv != (*it)->getEndVertex()) {
+          Msg::Warning("Strange!");
+        }
+        seam = true;
+      }
+    }
+    if(!seam) params.push_back(gv->reparamOnFace(gf, 1));
+  }
+  else if(v->onWhat()->dim() == 1) {
+    GEdge *ge = (GEdge *)v->onWhat();
+    if(!ge->haveParametrization()) return;
+    double UU;
+    v->getParameter(0, UU);
+    if(UU == 0.0) UU = ge->parFromPoint(v->point());
+    params.push_back(ge->reparamOnFace(gf, UU, 1));
+    if(ge->isSeam(gf)) params.push_back(ge->reparamOnFace(gf, UU, -1));
+  }
+  else {
+    double UU, VV;
+    if(v->onWhat() == gf && v->getParameter(0, UU) && v->getParameter(1, VV)) {
+      params.push_back(SPoint2(UU, VV));
+      if(gf->periodic(0) && gf->periodic(1)) {
+        double Tu = gf->period(0);
+        double Tv = gf->period(1);
+        params.push_back(SPoint2(UU + Tu, VV + Tv));
+        params.push_back(SPoint2(UU + Tu, VV - Tv));
+        params.push_back(SPoint2(UU - Tu, VV + Tv));
+        params.push_back(SPoint2(UU - Tu, VV - Tv));
+      }
+      else if(gf->periodic(0)) {
+        double Tu = gf->period(0);
+        params.push_back(SPoint2(UU + Tu, VV));
+        params.push_back(SPoint2(UU - Tu, VV));
+      }
+      else if(gf->periodic(1)) {
+        double Tv = gf->period(1);
+        params.push_back(SPoint2(UU, VV + Tv));
+        params.push_back(SPoint2(UU, VV - Tv));
+      }
+    }
+  }
+}
+
+bool reparamMeshVertexOnFaceWithRef(GFace *gf, MVertex *v, const SPoint2 &ref,
+                                    SPoint2 &param)
+{
+  std::vector<SPoint2> p1s;
+  getAllParametersWithPeriodJump(v, gf, p1s);
+  if(p1s.size() == 0) { return false; }
+  else if(p1s.size() == 0) {
+    param = p1s[0];
+    return true;
+  }
+
+  double dmin2 = DBL_MAX;
+  for(size_t i = 0; i < p1s.size(); ++i) {
+    const SPoint2 &uv = p1s[i];
+    double d2 = std::pow(uv.x() - ref.x(), 2) + std::pow(uv.y() - ref.y(), 2);
+    if(d2 < dmin2) {
+      dmin2 = d2;
+      param = uv;
+    }
+  }
+  return true;
+}
+
+std::vector<SPoint2> paramOnElement(GFace *gf, MElement *t)
+{
+  if(t == nullptr) return {};
+  const size_t n = t->getNumVertices();
+  std::vector<SPoint2> uvs(n, SPoint2(0., 0.));
+
+  bool reparam = false;
+  for(size_t lv = 0; lv < n; ++lv) {
+    MVertex *v = t->getVertex(lv);
+    bool onGf = (dynamic_cast<GFace *>(v->onWhat()) == gf);
+    if(onGf) {
+      v->getParameter(0, uvs[lv][0]);
+      v->getParameter(1, uvs[lv][1]);
+    }
+    else {
+      reparam = true;
+    }
+  }
+
+  if(reparam) {
+    bool found = false;
+    for(size_t lv = 0; lv < n; ++lv) {
+      MVertex *v = t->getVertex(lv);
+      bool onGf = (dynamic_cast<GFace *>(v->onWhat()) == gf);
+      if(onGf) {
+        v->getParameter(0, uvs[lv][0]);
+        v->getParameter(1, uvs[lv][1]);
+        for(size_t k = 1; k < n; ++k) {
+          MVertex *v2 = t->getVertex((lv + k) % n);
+          reparamMeshVertexOnFaceWithRef(gf, v2, uvs[lv], uvs[(lv + k) % n]);
+        }
+        found = true;
+        break;
+      }
+    }
+    if(!found) {
+      /* Element with no vertex inside the GFace, difficult to get
+       * good UV parametrization, we use center projection to get
+       * a initial guess */
+      SPoint3 center = t->barycenter();
+      double initialGuess[2] = {0., 0.};
+      GPoint proj = gf->closestPoint(center, initialGuess);
+      if(proj.succeeded()) {
+        SPoint2 ref(proj.u(), proj.v());
+        for(size_t k = 0; k < n; ++k) {
+          MVertex *v = t->getVertex(k);
+          reparamMeshVertexOnFaceWithRef(gf, v, ref, uvs[k]);
+        }
+      }
+      else {
+        Msg::Error("parametrization not found for element");
+      }
+    }
+  }
+  return uvs;
+}
+
+std::vector<MTriangle *>
+trianglesFromQuads(const std::vector<MQuadrangle *> &quads)
+{
+  std::vector<MTriangle *> tris;
+  tris.reserve(2 * quads.size());
+  for(MQuadrangle *q : quads) {
+    MTriangle *t11;
+    MTriangle *t12;
+    if(std::min(q->getVertex(0)->getNum(), q->getVertex(2)->getNum()) <
+       std::min(q->getVertex(1)->getNum(), q->getVertex(3)->getNum())) {
+      t11 = new MTriangle(q->getVertex(0), q->getVertex(1), q->getVertex(2));
+      t12 = new MTriangle(q->getVertex(0), q->getVertex(2), q->getVertex(3));
+    }
+    else {
+      t11 = new MTriangle(q->getVertex(0), q->getVertex(1), q->getVertex(3));
+      t12 = new MTriangle(q->getVertex(3), q->getVertex(1), q->getVertex(2));
+    }
+    tris.push_back(t11);
+    tris.push_back(t12);
+  }
+  return tris;
+}
+
+bool getGFaceTriangles(GFace *gf, std::vector<MTriangle *> &triangles,
+                       std::vector<MTriangle *> &requireDelete,
+                       bool copyExisting)
+{
+  triangles.clear();
+  requireDelete.clear();
+
+  /* Existing pure tri or pure quad mesh on the GFace */
+  if(gf->triangles.size() > 0 && gf->quadrangles.size() == 0) {
+    if(copyExisting) {
+      triangles.resize(gf->triangles.size());
+      for(size_t i = 0; i < gf->triangles.size(); ++i) {
+        triangles[i] = new MTriangle(gf->triangles[i]->getVertex(0),
+                                     gf->triangles[i]->getVertex(1),
+                                     gf->triangles[i]->getVertex(2));
+      }
+      requireDelete = triangles;
+    }
+    else {
+      triangles = gf->triangles;
+    }
+    return true;
+  }
+  else if(gf->triangles.size() == 0 && gf->quadrangles.size() > 0) {
+    triangles = trianglesFromQuads(gf->quadrangles);
+    requireDelete = triangles;
+    return true;
+  }
+  else if(gf->triangles.size() > 0 && gf->quadrangles.size() > 0) {
+    /* quad-dominant mesh */
+    /* - triangles from triangles */
+    if(copyExisting) {
+      triangles.resize(gf->triangles.size());
+      for(size_t i = 0; i < gf->triangles.size(); ++i) {
+        triangles[i] = new MTriangle(gf->triangles[i]->getVertex(0),
+                                     gf->triangles[i]->getVertex(1),
+                                     gf->triangles[i]->getVertex(2));
+      }
+      requireDelete = triangles;
+    }
+    else {
+      triangles = gf->triangles;
+    }
+    /* - triangles from quads */
+    std::vector<MTriangle *> quadSplit = trianglesFromQuads(gf->quadrangles);
+    append(triangles, quadSplit);
+    append(requireDelete, quadSplit);
+    return true;
+  }
+
+  /* Check if there is the background mesh of PACK */
+  const std::string BMESH_NAME = "bmesh_pack";
+  if(backgroudMeshExists(BMESH_NAME)) {
+    if(copyExisting) {
+      Msg::Error("copyExisting not supported here (but simple to fix)");
+      return false;
+    }
+    GlobalBackgroundMesh &bmesh = getBackgroundMesh(BMESH_NAME);
+    auto it = bmesh.faceBackgroundMeshes.find(gf);
+    if(it != bmesh.faceBackgroundMeshes.end() &&
+       it->second.triangles.size() > 0) {
+      /* Get pointers to triangles in the background mesh */
+      triangles.resize(it->second.triangles.size());
+      for(size_t i = 0; i < it->second.triangles.size(); ++i) {
+        triangles[i] = &(it->second.triangles[i]);
+      }
+      return true;
+    }
+  }
+
+  /* Check if there is another background mesh */
+  for(auto &bmesh : global_bmeshes) {
+    auto it = bmesh->faceBackgroundMeshes.find(gf);
+    if(it != bmesh->faceBackgroundMeshes.end() &&
+       it->second.triangles.size() > 0) {
+      if(copyExisting) {
+        Msg::Error("copyExisting not supported here (but simple to fix)");
+        return false;
+      }
+      /* Get pointers to triangles in the background mesh */
+      triangles.resize(it->second.triangles.size());
+      for(size_t i = 0; i < it->second.triangles.size(); ++i) {
+        triangles[i] = &(it->second.triangles[i]);
+      }
+      return true;
+    }
+  }
+
+  return false;
+}
+
+bool fillSurfaceProjector(GFace *gf, SurfaceProjector *sp)
+{
+  if(sp == nullptr) {
+    Msg::Error("fillSurfaceProjector: given SurfaceProjector* is null !");
+    return false;
+  }
+
+  bool okstl = sp->initialize(gf, {}, true);
+  if(okstl) return true;
+
+  std::vector<MTriangle *> triangles;
+  std::vector<MTriangle *> trianglesToDel;
+  bool okgt = getGFaceTriangles(gf, triangles, trianglesToDel);
+  if(!okgt) {
+    Msg::Error("fillSurfaceProjector: case not supported, no triangles");
+    return false;
+  }
+
+  bool oki = sp->initialize(gf, triangles);
+  if(!oki) { Msg::Error("failed to initialize the surface projector"); }
+
+  for(MTriangle *t : trianglesToDel) delete t;
+
+  return true;
+}
+
+int surfaceEulerCharacteristicDiscrete(
+  const std::vector<MTriangle *> &triangles)
+{
+  if(triangles.size() == 0) {
+    Msg::Error("no triangulation for face, cannot compute discrete Euler "
+               "characteristic");
+    return std::numeric_limits<int>::max();
+  }
+  std::vector<size_t> vertices;
+  std::vector<std::array<size_t, 2> > edges;
+  vertices.reserve(3 * triangles.size());
+  edges.reserve(3 * triangles.size());
+  for(MTriangle *t : triangles) {
+    for(size_t lv = 0; lv < 3; ++lv) {
+      size_t v1 = t->getVertex(lv)->getNum();
+      size_t v2 = t->getVertex((lv + 1) % 3)->getNum();
+      std::array<size_t, 2> vPair = {v1, v2};
+      if(v1 > v2) vPair = {v2, v1};
+      edges.push_back(vPair);
+      vertices.push_back(v1);
+    }
+  }
+  sort_unique(vertices);
+  sort_unique(edges);
+  int S = triangles.size();
+  int E = edges.size();
+  int V = vertices.size();
+  return V - E + S;
+}
+
+inline void normalize_accurate(SVector3 &a)
+{
+  double amp = std::abs(a.data()[0]);
+  amp = std::max(amp, std::abs(a.data()[1]));
+  amp = std::max(amp, std::abs(a.data()[2]));
+  if(amp == 0.) { return; }
+  a = amp * a;
+  a.normalize();
+}
+
+inline double angleVectors(SVector3 a, SVector3 b)
+{
+  if(a.normSq() == 0. || b.normSq() == 0.) return DBL_MAX;
+  normalize_accurate(a);
+  normalize_accurate(b);
+  return acos(ArrayGeometry::clamp(dot(a, b), -1., 1.));
+}
+
+bool fillGFaceInfo(GFace *gf, GFaceInfo &info,
+                   const std::vector<MTriangle *> &triangles)
+{
+  info.gf = gf;
+  info.chi = 0;
+  info.cornerIsNonManifold.clear();
+  for(auto &a : info.bdrValVertices) a.clear();
+  info.intSumVal3mVal5 = 0;
+
+  /* Compute geometric info */
+  robin_hood::unordered_map<GVertex *, std::vector<MElement *> > corner2tris;
+  robin_hood::unordered_map<GVertex *, double> corner2angle;
+  for(MTriangle *t : triangles) {
+    for(size_t lv = 0; lv < 3; ++lv) {
+      MVertex *v = t->getVertex(lv);
+      GVertex *gv = v->onWhat()->cast2Vertex();
+      if(gv != nullptr) {
+        MVertex *vPrev = t->getVertex((3 + lv - 1) % 3);
+        MVertex *vNext = t->getVertex((lv + 1) % 3);
+        SVector3 pNext = vNext->point();
+        SVector3 pPrev = vPrev->point();
+        SVector3 pCurr = v->point();
+        double agl = angleVectors(pNext - pCurr, pPrev - pCurr);
+        corner2tris[gv].push_back(t);
+        corner2angle[gv] += agl;
+      }
+    }
+  }
+  robin_hood::unordered_set<GVertex *> boundaryCADcorners;
+  for(GEdge *ge : gf->edges())
+    for(GVertex *gv : ge->vertices()) { boundaryCADcorners.insert(gv); }
+
+  for(const auto &kv : corner2tris) {
+    GVertex *gv = kv.first;
+    /* Check if corner is manifold */
+    {
+      auto it = boundaryCADcorners.find(gv);
+      if(it == boundaryCADcorners.end()) continue; /* ignore interior GVertex */
+    }
+    std::vector<MElement *> elts = kv.second;
+    std::vector<MVertex *> bnd;
+    bool okb = buildBoundary(elts, bnd);
+    if(!okb) {
+      info.cornerIsNonManifold.insert(gv);
+      continue;
+    }
+    double angle = corner2angle[gv];
+    double angle_deg = 180. / M_PI * angle;
+    if(angle_deg < 90. + 45.) { info.bdrValVertices[1].insert(gv); }
+    else if(angle_deg < 180. + 45.) {
+      info.bdrValVertices[2].insert(gv);
+    }
+    else if(angle_deg < 270. + 45.) {
+      info.bdrValVertices[3].insert(gv);
+    }
+    else if(angle_deg < 360.) {
+      info.bdrValVertices[4].insert(gv);
+    }
+    else {
+      Msg::Warning(
+        "CAD vertex (surf=%i,node=%i) has angle = %f deg (interior node ?)",
+        gf->tag(), gv->tag(), angle_deg);
+      continue;
+    }
+  }
+  info.chi = surfaceEulerCharacteristicDiscrete(triangles);
+
+  /* discrete topological relations between irregular vertices:
+   *  sum3m5 = n_val3 - n_val5 = 4 \chi + m_val3 - m_val1  + 2 m_val4 */
+  info.intSumVal3mVal5 = 4 * info.chi + int(info.bdrValVertices[3].size()) -
+                         int(info.bdrValVertices[1].size()) +
+                         2 * int(info.bdrValVertices[4].size());
+
+  return true;
+}
+
+bool fillGFaceInfo(GFace *gf, GFaceInfo &info)
+{
+  info.gf = gf;
+  info.chi = 0;
+  info.cornerIsNonManifold.clear();
+  for(auto &a : info.bdrValVertices) a.clear();
+  info.intSumVal3mVal5 = 0;
+
+  std::vector<MTriangle *> triangles;
+  std::vector<MTriangle *> trianglesToDel;
+  bool okgt = getGFaceTriangles(gf, triangles, trianglesToDel);
+  if(!okgt) {
+    Msg::Warning("fillGFaceInfo: case not supported, no triangles %d %lu %lu",gf->tag(),gf->triangles.size(),gf->quadrangles.size());
+    return false;
+  }
+
+  bool okr = fillGFaceInfo(gf, info, triangles);
+
+  for(MTriangle *t : trianglesToDel) delete t;
+
+  return okr;
+}
+
+bool isTopologicalDisk(const GFaceInfo &info) { return info.chi == 1; }
+
+bool haveConcaveCorners(const GFaceInfo &info)
+{
+  if(info.bdrValVertices[3].size() > 0 || info.bdrValVertices[4].size() > 0) {
+    return true;
+  }
+  return false;
+}
+
+

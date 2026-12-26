@@ -1,0 +1,523 @@
+// Gmsh - Copyright (C) 1997-2026 C. Geuzaine, J.-F. Remacle
+//
+// See the LICENSE.txt file in the Gmsh root directory for license information.
+// Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
+
+#include <string.h>
+#include <stdlib.h>
+#include <algorithm>
+#include <thread>
+#include "GmshConfig.h"
+#include "GmshMessage.h"
+#include "VertexArray.h"
+#include "Context.h"
+#include "Numeric.h"
+#include "OS.h"
+
+
+std::vector<unsigned int> VertexArray::vboToDelete;
+unsigned int VertexArray::vboContext = 1;
+long int VertexArray::statUniqueIn = 0;
+long int VertexArray::statUniqueKept = 0;
+
+// fill a corner key with the N corners sorted lexicographically, each with its
+// color, so that an element added with its corners in any order maps to the
+// same key (with the color of its first corner only, a face shared by two
+// elements that list its corners in another order was drawn twice)
+template <int N>
+static inline void fillCornerKey(CornerKey<N> &k, double *x, double *y,
+                                 double *z, unsigned char *r, unsigned char *g,
+                                 unsigned char *b, unsigned char *a)
+{
+  memset(&k, 0, sizeof(CornerKey<N>));
+  float p[N][3];
+  unsigned char c[N][4] = {};
+  for(int i = 0; i < N; i++) {
+    p[i][0] = (float)x[i];
+    p[i][1] = (float)y[i];
+    p[i][2] = (float)z[i];
+    if(r && g && b && a) {
+      c[i][0] = r[i];
+      c[i][1] = g[i];
+      c[i][2] = b[i];
+      c[i][3] = a[i];
+    }
+  }
+  // insertion sort: one comparison for a line, three at most for a triangle
+  auto before = [&](int i, int j) {
+    for(int d = 0; d < 3; d++)
+      if(p[i][d] != p[j][d]) return p[i][d] < p[j][d];
+    return false;
+  };
+  for(int i = 1; i < N; i++) {
+    for(int j = i; j > 0 && before(j, j - 1); j--) {
+      std::swap(p[j], p[j - 1]);
+      std::swap(c[j], c[j - 1]);
+    }
+  }
+  for(int i = 0; i < N; i++) {
+    for(int d = 0; d < 3; d++) k.p[3 * i + d] = p[i][d];
+    for(int d = 0; d < 4; d++) k.c[4 * i + d] = c[i][d];
+  }
+}
+
+void UniqueElementFilter::ShardLock::_yield() { std::this_thread::yield(); }
+
+// room for n keys at most half full, the keys already there hashed again
+void UniqueElementFilter::Shard::reserve(std::size_t n)
+{
+  std::size_t want = 16;
+  while(want < 2 * n) want *= 2;
+  if(want <= store.size()) return;
+  std::vector<std::uint64_t> old;
+  old.swap(store);
+  store.assign(want, 0);
+  table = &store[0];
+  mask = want - 1;
+  growAt = want / 2;
+  for(std::size_t i = 0; i < old.size(); i++) {
+    if(!old[i]) continue;
+    std::size_t j = old[i] & mask;
+    while(table[j]) j = (j + 1) & mask;
+    table[j] = old[i];
+  }
+}
+
+void UniqueElementFilter::reserve(std::size_t n)
+{
+  for(int i = 0; i < NUM_SHARDS; i++) _shard[i].reserve(n / NUM_SHARDS + 16);
+}
+
+bool UniqueElementFilter::isDuplicate(int npe, double *x, double *y, double *z,
+                                     unsigned char *r, unsigned char *g,
+                                     unsigned char *b, unsigned char *a)
+{
+  std::uint64_t h;
+  if(npe == 2) {
+    CornerKey<2> k;
+    fillCornerKey<2>(k, x, y, z, r, g, b, a);
+    h = vaHashKey(&k, sizeof(CornerKey<2>));
+  }
+  else if(npe == 3) {
+    CornerKey<3> k;
+    fillCornerKey<3>(k, x, y, z, r, g, b, a);
+    h = vaHashKey(&k, sizeof(CornerKey<3>));
+  }
+  else
+    return false;
+
+  return isDuplicate(h);
+}
+
+VertexArray::~VertexArray()
+{
+  if(_ownsFilter) delete _filter;
+  // only delete names of the current context: those of a recreated context
+  // are gone and may have been reused
+  if(getVboValid())
+    for(int i = 0; i < 3; i++)
+      if(_vbo[i]) vboToDelete.push_back(_vbo[i]);
+}
+
+UniqueElementFilter *VertexArray::getUniqueFilter(bool threaded)
+{
+  if(!_filter) {
+    _filter = new UniqueElementFilter(threaded);
+    _ownsFilter = true;
+  }
+  else if(threaded)
+    _filter->setThreaded();
+  return _filter;
+}
+
+void VertexArray::setUniqueFilter(UniqueElementFilter *f)
+{
+  if(_ownsFilter) delete _filter;
+  _filter = f;
+  _ownsFilter = false;
+}
+
+VertexArray::VertexArray(int numVerticesPerElement, std::size_t numElements)
+  : _numVerticesPerElement(numVerticesPerElement), _filter(nullptr),
+    _ownsFilter(false),
+    _vboDirty(true), _vboContext(0), _statUniqueIn(0), _statUniqueKept(0)
+{
+  _vbo[0] = _vbo[1] = _vbo[2] = 0;
+
+  // (counted on 64 bits: the elements of a large mesh, times their vertices,
+  // times their coordinates, do not fit in an int)
+  std::size_t nb = (numElements ? numElements : 1) * _numVerticesPerElement;
+
+  double memv = (nb * 3. * sizeof(float)) / 1024. / 1024.;
+  double memmax = TotalRam() / 3.;
+  if(memv > memmax){
+    std::size_t old = nb;
+    nb = (std::size_t)(memmax / (3. * sizeof(float)) * 1024 * 1024);
+    Msg::Debug("Reduce preallocation of vertex array (%zu -> %zu)", old, nb);
+  }
+  _vertices.reserve(nb * 3);
+  _normals.reserve(nb * 3);
+  _colors.reserve(nb * 4);
+}
+
+double VertexArray::getMemoryInMB()
+{
+  std::size_t bytes = _vertices.size() * sizeof(float) +
+                      _normals.size() * sizeof(normal_type) +
+                      _colors.size() * sizeof(unsigned char);
+  return (double)bytes / 1024. / 1024.;
+}
+
+void VertexArray::_addVertex(float x, float y, float z)
+{
+  _vertices.push_back(x);
+  _vertices.push_back(y);
+  _vertices.push_back(z);
+}
+
+void VertexArray::_addNormal(float nx, float ny, float nz)
+{
+#if defined(HAVE_VISUDEV)
+  _normals.push_back(nx);
+  _normals.push_back(ny);
+  _normals.push_back(nz);
+#else
+  // storing the normals as bytes hurts rendering performance, but it
+  // significantly reduces the memory footprint
+  char cx = float2char(nx);
+  char cy = float2char(ny);
+  char cz = float2char(nz);
+  _normals.push_back(cx);
+  _normals.push_back(cy);
+  _normals.push_back(cz);
+#endif
+}
+
+void VertexArray::_addColor(unsigned char r, unsigned char g, unsigned char b,
+                            unsigned char a)
+{
+  _colors.push_back(r);
+  _colors.push_back(g);
+  _colors.push_back(b);
+  _colors.push_back(a);
+}
+
+void VertexArray::add(double *x, double *y, double *z, SVector3 *n,
+                      unsigned int *col, bool unique)
+{
+  if(col){
+    unsigned char r[100], g[100], b[100], a[100];
+    int npe = getNumVerticesPerElement();
+    // (as CTX::unpackRed() and the others do, without a call for each)
+    const bool big = CTX::instance()->bigEndian;
+    for(int i = 0; i < npe; i++){
+      unsigned int c = col[i];
+      r[i] = big ? (c >> 24) & 0xff : c & 0xff;
+      g[i] = big ? (c >> 16) & 0xff : (c >> 8) & 0xff;
+      b[i] = big ? (c >> 8) & 0xff : (c >> 16) & 0xff;
+      a[i] = big ? c & 0xff : (c >> 24) & 0xff;
+    }
+    add(x, y, z, n, r, g, b, a, unique);
+  }
+  else
+    add(x, y, z, n, nullptr, nullptr, nullptr, nullptr, unique);
+}
+
+void VertexArray::add(double *x, double *y, double *z, SVector3 *n,
+                      unsigned char *r, unsigned char *g, unsigned char *b,
+                      unsigned char *a, bool unique)
+{
+  int npe = getNumVerticesPerElement();
+
+  // drop elements that have already been added: an edge or a face shared by
+  // several elements is only drawn once. This reduces both the memory and the
+  // rendering time, at the price of a hash table lookup per element.
+  if(unique && (npe == 2 || npe == 3)) {
+    _statUniqueIn += npe;
+    if(getUniqueFilter(false)->isDuplicate(npe, x, y, z, r, g, b, a)) return;
+    _statUniqueKept += npe;
+  }
+
+  // the arrays grow once for the element, not once for each number
+  std::size_t nv = _vertices.size();
+  _vertices.resize(nv + 3 * npe);
+  float *pv = &_vertices[nv];
+  for(int i = 0; i < npe; i++) {
+    *pv++ = (float)x[i];
+    *pv++ = (float)y[i];
+    *pv++ = (float)z[i];
+  }
+  if(n) {
+    std::size_t nn = _normals.size();
+    _normals.resize(nn + 3 * npe);
+    normal_type *pn = &_normals[nn];
+    for(int i = 0; i < npe; i++) {
+#if defined(HAVE_VISUDEV)
+      *pn++ = (float)n[i].x();
+      *pn++ = (float)n[i].y();
+      *pn++ = (float)n[i].z();
+#else
+      *pn++ = float2char((float)n[i].x());
+      *pn++ = float2char((float)n[i].y());
+      *pn++ = float2char((float)n[i].z());
+#endif
+    }
+  }
+  if(r && g && b && a) {
+    std::size_t nc = _colors.size();
+    _colors.resize(nc + 4 * npe);
+    unsigned char *pc = &_colors[nc];
+    for(int i = 0; i < npe; i++) {
+      *pc++ = r[i];
+      *pc++ = g[i];
+      *pc++ = b[i];
+      *pc++ = a[i];
+    }
+  }
+}
+
+int VertexArray::addBlock(int n)
+{
+  int first = getNumVertices();
+  if(n <= 0) return first;
+  _vertices.resize(3 * (first + n));
+  _normals.resize(3 * (first + n));
+  _colors.resize(4 * (first + n));
+  return first;
+}
+
+void VertexArray::printStats()
+{
+  if(!statUniqueIn) return;
+  Msg::Debug("Vertex array unique filter: %ld -> %ld corners (%.2fx)",
+            statUniqueIn, statUniqueKept,
+            (double)statUniqueIn / statUniqueKept);
+  statUniqueIn = statUniqueKept = 0;
+}
+
+void VertexArray::finalize()
+{
+  statUniqueIn += _statUniqueIn;
+  statUniqueKept += _statUniqueKept;
+  _statUniqueIn = _statUniqueKept = 0;
+  if(_ownsFilter) {
+    delete _filter;
+    _filter = nullptr;
+    _ownsFilter = false;
+  }
+}
+
+// depth of the barycentre of an element along the view direction (left as
+// the sum of the vertices, as only the order matters)
+static double alphaKey(const float *v, int numVertices, const double eye[3])
+{
+  double cg[3] = {0., 0., 0.};
+  for(int i = 0; i < numVertices; i++) {
+    cg[0] += v[3 * i];
+    cg[1] += v[3 * i + 1];
+    cg[2] += v[3 * i + 2];
+  }
+  return prosca(eye, cg);
+}
+
+void VertexArray::sort(double x, double y, double z)
+{
+  // the arrays are rewritten: they will have to be uploaded again
+  _vboDirty = true;
+
+  int npe = getNumVerticesPerElement();
+  int n = getNumVertices() / npe;
+  if(n < 2) return;
+
+  // the key of each element, computed once rather than in the comparison
+  double eye[3] = {x, y, z};
+  std::vector<std::pair<double, int> > order(n);
+  for(int i = 0; i < n; i++)
+    order[i] = std::make_pair(alphaKey(&_vertices[3 * npe * i], npe, eye), i);
+  // on the key alone, to keep the order of equal keys as before
+  std::sort(order.begin(), order.end(),
+            [](const std::pair<double, int> &a, const std::pair<double, int> &b) {
+              return a.first < b.first;
+            });
+
+  // and the three arrays are gathered into the new order an element at a time
+  std::vector<float> sortedVertices(_vertices.size());
+  std::vector<normal_type> sortedNormals(_normals.size());
+  std::vector<unsigned char> sortedColors(_colors.size());
+  const std::size_t vs = 3 * npe, ns = 3 * npe, cs = 4 * npe;
+  for(int i = 0; i < n; i++) {
+    int k = order[i].second;
+    memcpy(&sortedVertices[vs * i], &_vertices[vs * k], vs * sizeof(float));
+    if(!_normals.empty())
+      memcpy(&sortedNormals[ns * i], &_normals[ns * k],
+             ns * sizeof(normal_type));
+    if(!_colors.empty()) memcpy(&sortedColors[cs * i], &_colors[cs * k], cs);
+  }
+
+  _vertices.swap(sortedVertices);
+  _normals.swap(sortedNormals);
+  _colors.swap(sortedColors);
+}
+
+char *VertexArray::toChar(int num, const std::string &name, int type,
+                          double min, double max, int numsteps, double time,
+                          const SBoundingBox3d &bbox, int &len)
+{
+  int vn = _vertices.size(), nn = _normals.size(), cn = _colors.size();
+  int vs = vn * sizeof(float),
+      ns = nn * sizeof(normal_type),
+      cs = cn * sizeof(unsigned char);
+  int is = sizeof(int), ds = sizeof(double);
+  int ss = name.size();
+  double xmin = bbox.min().x(), ymin = bbox.min().y(), zmin = bbox.min().z();
+  double xmax = bbox.max().x(), ymax = bbox.max().y(), zmax = bbox.max().z();
+
+  len = ss + 7 * is + 9 * ds + vs + ns + cs;
+  char *bytes = new char[len];
+  int index = 0;
+  memcpy(&bytes[index], &num, is); index += is;
+  memcpy(&bytes[index], &ss, is); index += is;
+  memcpy(&bytes[index], name.c_str(), ss); index += ss;
+  memcpy(&bytes[index], &type, is); index += is;
+  memcpy(&bytes[index], &min, ds); index += ds;
+  memcpy(&bytes[index], &max, ds); index += ds;
+  memcpy(&bytes[index], &numsteps, is); index += is;
+  memcpy(&bytes[index], &time, ds); index += ds;
+  memcpy(&bytes[index], &xmin, ds); index += ds;
+  memcpy(&bytes[index], &ymin, ds); index += ds;
+  memcpy(&bytes[index], &zmin, ds); index += ds;
+  memcpy(&bytes[index], &xmax, ds); index += ds;
+  memcpy(&bytes[index], &ymax, ds); index += ds;
+  memcpy(&bytes[index], &zmax, ds); index += ds;
+  memcpy(&bytes[index], &vn, is); index += is;
+  if(vs){ memcpy(&bytes[index], &_vertices[0], vs); index += vs; }
+  memcpy(&bytes[index], &nn, is); index += is;
+  if(ns){ memcpy(&bytes[index], &_normals[0], ns); index += ns; }
+  memcpy(&bytes[index], &cn, is); index += is;
+  if(cs){ memcpy(&bytes[index], &_colors[0], cs); /* index += cs; */ }
+  return bytes;
+}
+
+int VertexArray::decodeHeader(int length, const char *bytes, int swap,
+                              std::string &name, int &tag, int &type,
+                              double &min, double &max, int &numSteps, double &time,
+                              double &xmin, double &ymin, double &zmin,
+                              double &xmax, double &ymax, double &zmax)
+{
+  int is = sizeof(int), ds = sizeof(double);
+
+  if(length < 4 * is + 9 * ds){
+    Msg::Error("Too few bytes to create vertex array: %d", length);
+    return 0;
+  }
+
+  if(swap){
+    Msg::Error("Should swap bytes in vertex array--not implemented yet");
+    return 0;
+  }
+
+  int index = 0;
+  memcpy(&tag, &bytes[index], is); index += is;
+  int ss; memcpy(&ss, &bytes[index], is); index += is;
+  if(ss){
+    std::vector<char> n(ss);
+    memcpy(&n[0], &bytes[index], ss); index += ss;
+    for(std::size_t i = 0; i < n.size(); i++) name += n[i];
+  }
+  memcpy(&type, &bytes[index], is); index += is;
+  memcpy(&min, &bytes[index], ds); index += ds;
+  memcpy(&max, &bytes[index], ds); index += ds;
+  memcpy(&numSteps, &bytes[index], is); index += is;
+  memcpy(&time, &bytes[index], ds); index += ds;
+  memcpy(&xmin, &bytes[index], ds); index += ds;
+  memcpy(&ymin, &bytes[index], ds); index += ds;
+  memcpy(&zmin, &bytes[index], ds); index += ds;
+  memcpy(&xmax, &bytes[index], ds); index += ds;
+  memcpy(&ymax, &bytes[index], ds); index += ds;
+  memcpy(&zmax, &bytes[index], ds); index += ds;
+  return index;
+}
+
+void VertexArray::fromChar(int length, const char *bytes, int swap)
+{
+  std::string name;
+  int tag, type, numSteps;
+  double min, max, time, xmin, ymin, zmin, xmax, ymax, zmax;
+  int index = decodeHeader(length, bytes, swap, name, tag, type, min, max,
+                           numSteps, time, xmin, ymin, zmin, xmax, ymax, zmax);
+  if(!index) return;
+
+  int is = sizeof(int);
+  int vn; memcpy(&vn, &bytes[index], is); index += is;
+  if(vn){
+    _vertices.resize(vn); int vs = vn * sizeof(float);
+    memcpy(&_vertices[0], &bytes[index], vs); index += vs;
+  }
+
+  int nn; memcpy(&nn, &bytes[index], is); index += is;
+  if(nn){
+    _normals.resize(nn);
+    int ns = nn * sizeof(normal_type);
+    memcpy(&_normals[0], &bytes[index], ns); index += ns;
+  }
+
+  int cn; memcpy(&cn, &bytes[index], is); index += is;
+  if(cn){
+    _colors.resize(cn); int cs = cn * sizeof(unsigned char);
+    memcpy(&_colors[0], &bytes[index], cs); /* index += cs; */
+  }
+}
+
+VertexArray *VertexArray::edges()
+{
+  VertexArray *va = new VertexArray(2, getNumVertices());
+  if(_numVerticesPerElement != 3) return va;
+  bool normals = hasNormals(), colors = hasColors();
+  const int ends[3][2] = {{0, 1}, {1, 2}, {2, 0}};
+  for(int t = 0; t + 2 < getNumVertices(); t += 3) {
+    for(int e = 0; e < 3; e++) {
+      int v[2] = {t + ends[e][0], t + ends[e][1]};
+      double x[2], y[2], z[2];
+      unsigned char c[4][2];
+      for(int i = 0; i < 2; i++) {
+        x[i] = _vertices[3 * v[i]];
+        y[i] = _vertices[3 * v[i] + 1];
+        z[i] = _vertices[3 * v[i] + 2];
+        for(int j = 0; j < 4; j++) c[j][i] = colors ? _colors[4 * v[i] + j] : 0;
+      }
+      if(va->getUniqueFilter(false)->isDuplicate(
+           2, x, y, z, colors ? c[0] : nullptr, colors ? c[1] : nullptr,
+           colors ? c[2] : nullptr, colors ? c[3] : nullptr))
+        continue;
+      for(int i = 0; i < 2; i++) {
+        va->_addVertex((float)x[i], (float)y[i], (float)z[i]);
+        if(normals)
+          for(int j = 0; j < 3; j++)
+            va->_normals.push_back(_normals[3 * v[i] + j]);
+        if(colors) va->_addColor(c[0][i], c[1][i], c[2][i], c[3][i]);
+      }
+    }
+  }
+  va->finalize();
+  return va;
+}
+
+void VertexArray::merge(VertexArray* va, const unsigned char *color)
+{
+  _statUniqueIn += va->_statUniqueIn;
+  _statUniqueKept += va->_statUniqueKept;
+  if(va->getNumVertices() != 0) {
+    _vertices.insert(_vertices.end(), va->_vertices.begin(),
+                     va->_vertices.end());
+    _normals.insert(_normals.end(), va->_normals.begin(), va->_normals.end());
+    if(color) {
+      // the merged data is drawn in a single color: repeat it (no reserve()
+      // here, which would be quadratic over the merged arrays)
+      for(int i = 0; i < va->getNumVertices(); i++)
+        for(int j = 0; j < 4; j++) _colors.push_back(color[j]);
+    }
+    else
+      _colors.insert(_colors.end(), va->_colors.begin(), va->_colors.end());
+  }
+  _vboDirty = true;
+}

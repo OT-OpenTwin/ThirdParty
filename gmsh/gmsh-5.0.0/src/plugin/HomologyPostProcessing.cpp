@@ -1,0 +1,274 @@
+// Gmsh - Copyright (C) 1997-2026 C. Geuzaine, J.-F. Remacle
+//
+// See the LICENSE.txt file in the Gmsh root directory for license information.
+// Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
+//
+// Contributor(s): Matti Pellikka (initial implementation)
+
+#include <stdlib.h>
+#include <string>
+#include <iostream>
+#include <sstream>
+#include <cmath>
+#include "GmshGlobal.h"
+#include "GmshConfig.h"
+#include "GModel.h"
+#include "Chain.h"
+#include "fullMatrix.h"
+#include "HomologyPostProcessing.h"
+
+GMSH_HomologyPostProcessingPlugin::GMSH_HomologyPostProcessingPlugin()
+  : GMSH_PostPlugin(
+      {{GMSH_FULLRC, "ApplyBoundaryOperatorToResults", nullptr, 0}},
+      {
+        {GMSH_FULLRC, "TransformationMatrix", nullptr, "1, 0; 0, 1"},
+        {GMSH_FULLRC, "NameForResultChains", nullptr, "c"},
+      },
+      // these lists were strings of numbers separated by commas
+      {{GMSH_FULLRC, "PhysicalGroupsOfOperatedChains", {1, 2}, true},
+       {GMSH_FULLRC, "PhysicalGroupsOfOperatedChains2", {}, true},
+       {GMSH_FULLRC, "PhysicalGroupsToTraceResults", {}, true},
+       {GMSH_FULLRC, "PhysicalGroupsToProjectResults", {}, true}})
+{
+}
+
+std::string GMSH_HomologyPostProcessingPlugin::getHelp() const
+{
+  return "Plugin(HomologyPostProcessing) operates on representative "
+         "basis chains of homology and cohomology spaces. Functionality:\n\n"
+
+         "1. (co)homology basis transformation:\n "
+         "'TransformationMatrix': Integer matrix of the transformation.\n "
+         "'PhysicalGroupsOfOperatedChains': (Co)chains of a (co)homology space "
+         "basis to be transformed.\n "
+         "Results a new (co)chain basis that is an integer combination of the "
+         "given basis.\n\n"
+
+         "2. Make basis representations of a homology space and a cohomology "
+         "space compatible:\n"
+         "'PhysicalGroupsOfOperatedChains': Chains of a homology space basis.\n"
+         "'PhysicalGroupsOfOperatedChains2': Cochains of a cohomology space "
+         "basis.\n"
+         "Results a new basis for the homology space such that the incidence "
+         "matrix of the new basis and the basis of the cohomology space is the "
+         "identity matrix.\n\n"
+
+         "Options:\n"
+         "'PhysicalGroupsToTraceResults': Trace the resulting (co)chains to "
+         "the given physical groups.\n"
+         "'PhysicalGroupsToProjectResults': Project the resulting (co)chains "
+         "to the complement of the given physical groups.\n"
+         "'NameForResultChains': Post-processing view name prefix for the "
+         "results.\n"
+         "'ApplyBoundaryOperatorToResults': Apply boundary operator to the "
+         "resulting chains.\n";
+}
+
+int GMSH_HomologyPostProcessingPlugin::detIntegerMatrix(
+  std::vector<int> &matrix)
+{
+  int n = sqrt((double)matrix.size());
+  fullMatrix<double> m(n, n);
+  for(int i = 0; i < n; i++)
+    for(int j = 0; j < n; j++) m(i, j) = matrix.at(i * n + j);
+
+  return (int)std::lround(m.determinant());
+}
+
+bool GMSH_HomologyPostProcessingPlugin::invertIntegerMatrix(
+  std::vector<int> &matrix)
+{
+  int n = sqrt((double)matrix.size());
+  fullMatrix<double> m(n, n);
+  for(int i = 0; i < n; i++)
+    for(int j = 0; j < n; j++) m(i, j) = matrix.at(i * n + j);
+
+  if(!m.invertInPlace()) {
+    Msg::Error("Matrix is not invertible");
+    return false;
+  }
+
+  // integer entries for a unimodular matrix: round, not truncate
+  for(int i = 0; i < n; i++)
+    for(int j = 0; j < n; j++) matrix.at(i * n + j) = (int)std::lround(m(i, j));
+  return true;
+}
+
+PView *GMSH_HomologyPostProcessingPlugin::execute(PView *v)
+{
+  std::string matrixString = optionStr(0);
+  std::string cname = optionStr(1);
+  std::string opString1 = listToString(optionList(0));
+  std::string opString2 = listToString(optionList(1));
+  std::string traceString = listToString(optionList(2));
+  std::string projectString = listToString(optionList(3));
+  int bd = (int)option(0);
+
+  GModel *m = GModel::current();
+
+  int n;
+  char a;
+  int cols = 0;
+  int col = 0;
+  std::vector<int> matrix;
+  if(matrixString != "I") {
+    std::istringstream ss(matrixString);
+    while(ss >> n) {
+      matrix.push_back(n);
+      col++;
+      if(ss >> a) {
+        if(a != ',' && a != ';') {
+          Msg::Error("Unexpected character \'%c\' while parsing \'%s\'", a,
+                     getOptionStr(0)->str);
+          return nullptr;
+        }
+        if(a == ';') {
+          if(cols != 0 && cols != col) {
+            Msg::Error("Number of columns must match (%d != %d)", cols, col);
+            return nullptr;
+          }
+          cols = col;
+          col = 0;
+        }
+      }
+    }
+    if(cols != 0 && cols != col && col != 0) {
+      Msg::Error("Number of columns must match (%d != %d)", cols, col);
+      return nullptr;
+    }
+    if(cols == 0) cols = col;
+  }
+
+  int rows = 0;
+  if(!matrix.empty()) {
+    rows = matrix.size() / cols;
+    if((int)matrix.size() % cols != 0) {
+      Msg::Error(
+        "Number of matrix rows and columns aren't compatible (residual: %d)",
+        (int)matrix.size() % cols);
+      return nullptr;
+    }
+  }
+
+  std::vector<int> basisPhysicals = optionIntList(0);
+  std::vector<int> basisPhysicals2 = optionIntList(1);
+
+  if(matrixString != "I" && (int)basisPhysicals.size() != cols &&
+     basisPhysicals2.empty()) {
+    Msg::Error(
+      "Number of matrix columns and operated chains must match (%d != %d)",
+      cols, (int)basisPhysicals.size());
+    return nullptr;
+  }
+  else if(matrixString == "I") {
+    cols = basisPhysicals.size();
+    rows = cols;
+    matrix = std::vector<int>(cols * cols, 0);
+    for(int i = 0; i < cols; i++) matrix.at(i * cols + i) = 1;
+  }
+
+  if(!basisPhysicals2.empty() &&
+     basisPhysicals.size() != basisPhysicals2.size()) {
+    Msg::Error("Number of operated chains must match (%d != %d)",
+               (int)basisPhysicals.size(), (int)basisPhysicals2.size());
+    return nullptr;
+  }
+
+  std::vector<int> tracePhysicals = optionIntList(2);
+  std::vector<int> projectPhysicals = optionIntList(3);
+
+  std::vector<Chain<int>> curBasis;
+  for(std::size_t i = 0; i < basisPhysicals.size(); i++) {
+    curBasis.push_back(Chain<int>(m, basisPhysicals.at(i)));
+  }
+  if(curBasis.empty()) {
+    Msg::Error("No operated chains given");
+    return nullptr;
+  }
+  int dim = curBasis.at(0).getDim();
+
+  std::vector<Chain<int>> curBasis2;
+  for(std::size_t i = 0; i < basisPhysicals2.size(); i++) {
+    curBasis2.push_back(Chain<int>(m, basisPhysicals2.at(i)));
+  }
+
+  if(!curBasis2.empty()) {
+    rows = curBasis2.size();
+    cols = curBasis.size();
+    matrix = std::vector<int>(rows * cols, 0);
+    for(int i = 0; i < rows; i++)
+      for(int j = 0; j < cols; j++)
+        matrix.at(i * cols + j) = incidence(curBasis2.at(i), curBasis.at(j));
+  }
+
+  if(!curBasis2.empty())
+    Msg::Debug("Incidence matrix: ");
+  else
+    Msg::Debug("Transformation matrix: ");
+  for(int i = 0; i < rows; i++)
+    for(int j = 0; j < cols; j++)
+      Msg::Debug("(%d, %d) = %d", i, j, matrix.at(i * cols + j));
+
+  std::vector<Chain<int>> newBasis(rows, Chain<int>());
+  if(!curBasis2.empty()) {
+    Msg::Info("Computing new basis %d-chains such that the incidence matrix of "
+              "%d-chain bases %s and %s is the indentity matrix",
+              dim, dim, opString1.c_str(), opString2.c_str());
+    int det = detIntegerMatrix(matrix);
+    if(det == 0) {
+      Msg::Error("Incidence matrix is singular: the chains of %s and %s are "
+                 "not dual bases",
+                 opString1.c_str(), opString2.c_str());
+      return nullptr;
+    }
+    if(det != 1 && det != -1)
+      Msg::Warning("Incidence matrix is not unimodular (det = %d)", det);
+    if(!invertIntegerMatrix(matrix)) return nullptr;
+    for(int i = 0; i < rows; i++)
+      for(int j = 0; j < cols; j++)
+        newBasis.at(i) += matrix.at(i * cols + j) * curBasis2.at(j);
+  }
+  else {
+    Msg::Info("Applying transformation matrix [%s] to %d-chains %s",
+              matrixString.c_str(), dim, opString1.c_str());
+    if(rows == cols) {
+      int det = detIntegerMatrix(matrix);
+      if(det != 1 && det != -1)
+        Msg::Warning("Transformation matrix is not unimodular (det = %d)", det);
+    }
+    for(int i = 0; i < rows; i++)
+      for(int j = 0; j < cols; j++)
+        newBasis.at(i) += matrix.at(i * cols + j) * curBasis.at(j);
+  }
+
+  if(bd) {
+    Msg::Info("Applying boundary operator to the result %d-chains", dim);
+    for(std::size_t i = 0; i < newBasis.size(); i++)
+      newBasis.at(i) = newBasis.at(i).getBoundary();
+  }
+
+  if(!tracePhysicals.empty()) {
+    Msg::Info("Taking trace of result %d-chains to domain %s", dim,
+              traceString.c_str());
+    for(std::size_t i = 0; i < newBasis.size(); i++)
+      newBasis.at(i) = newBasis.at(i).getTrace(m, tracePhysicals);
+  }
+  if(!projectPhysicals.empty()) {
+    Msg::Info("Taking projection of result %d-chains to the complement of the "
+              "domain %s",
+              dim, projectString.c_str());
+    for(std::size_t i = 0; i < newBasis.size(); i++)
+      newBasis.at(i) = newBasis.at(i).getProject(m, projectPhysicals);
+  }
+  if(!tracePhysicals.empty() || !projectPhysicals.empty())
+    ElemChain::clearVertexCache();
+
+  for(std::size_t i = 0; i < newBasis.size(); i++) {
+    std::string dims = convertInt(newBasis.at(i).getDim());
+    std::string nums = convertInt(i + 1);
+    newBasis.at(i).setName("C" + dims + " " + cname + nums);
+    newBasis.at(i).addToModel(m);
+  }
+
+  return nullptr;
+}
