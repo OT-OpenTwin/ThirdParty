@@ -38,6 +38,7 @@
 //   surfaces, embedded curves, surfaces and points, mesh size fields, and
 //   quadrangles on the boundary through pyramids.
 
+#include "../../api/gmshCancel.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -3592,7 +3593,7 @@ namespace pdel3d {
     std::vector<std::vector<double>> localPts(nthreads);
     std::vector<std::vector<tIdx>> localTets(nthreads);
     std::size_t lastKept = m.ntet / 8;
-    for(int iter = 0; iter < 42; iter++) {
+    for(int iter = 0; iter < 42 && !gmshMeshCancelled(); iter++) {
       const double t1 = TimeOfDay();
       // one candidate per unprocessed tet; the unprocessed tets are the new
       // ones, gathered at the end of the array, hence the dynamic schedule.
@@ -5206,6 +5207,7 @@ static int meshRegions(std::vector<GRegion *> &regions, splitQuadRecovery &sqr,
     opt.sizeData = &sd;
     opt.verbosity = verbosity;
     pdel3d::refine(m, opt);
+    if(gmshMeshCancelled()) return 0;
     if(sd.failed) {
       Msg::Warning("Mesh size evaluation failed");
       return 1;
@@ -5230,6 +5232,7 @@ static int meshRegions(std::vector<GRegion *> &regions, splitQuadRecovery &sqr,
     // the tets of the given points are an intermediate mesh, combined next
     opt.verbosity = points ? 0 : verbosity;
     pdel3d::optimize(m, opt);
+    if(gmshMeshCancelled() && !points) return 0;
     if(Msg::GetVerbosity() > 5) m.verify(false);
     Msg::Info("Done optimizing mesh (Wall %gs)", TimeOfDay() - t3);
     t3 = TimeOfDay();

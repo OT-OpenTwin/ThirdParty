@@ -35,6 +35,7 @@
 // (measured: worth ~14% on a planar case, nothing on curved ones, node counts
 // within 0.01%).
 
+#include "../../api/gmshCancel.h"
 #include <set>
 #include <array>
 #include <algorithm>
@@ -1640,7 +1641,7 @@ void bowyerWatsonFlat(GFace *gf, int MAXPNT,
   AllTris.makeHeap();
 
   int ITER = 0;
-  while(!AllTris.empty()) {
+  while(!gmshMeshCancelled() && !AllTris.empty()) {
     // pop() releases the slot of a triangle that was deleted while queued,
     // which the std::set version can only do when it reaches the front
     std::size_t worst = AllTris.pop();
@@ -1703,7 +1704,7 @@ void bowyerWatsonFrontalFlat(
     };
 
   // insert points
-  while(!ActiveTris.empty()) {
+  while(!gmshMeshCancelled() && !ActiveTris.empty()) {
     std::size_t worst = ActiveTris.pop();
 
     if(!(DATA.flags[worst] & TRI_DELETED) &&

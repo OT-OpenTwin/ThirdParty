@@ -7,6 +7,7 @@
 //   Koen Hillewaert
 //
 
+#include "../../api/gmshCancel.h"
 #include <algorithm>
 #include <sstream>
 #include <cstdint>
@@ -1931,6 +1932,7 @@ void SetOrderN(GModel *m, int order, bool linear, bool incomplete,
   }
 
   for(auto it = m->firstEdge(); it != m->lastEdge(); ++it) {
+    if(gmshMeshCancelled()) break;
     Msg::Info("Meshing curve %d order %d", (*it)->tag(), order);
     Msg::ProgressMeter(++counter, false, msg);
     if(onlyVisible && !(*it)->getVisibility()) continue;
@@ -1941,6 +1943,7 @@ void SetOrderN(GModel *m, int order, bool linear, bool incomplete,
   }
 
   for(auto it = m->firstFace(); it != m->lastFace(); ++it) {
+    if(gmshMeshCancelled()) break;
     Msg::Info("Meshing surface %d order %d", (*it)->tag(), order);
     Msg::ProgressMeter(++counter, false, msg);
     if(onlyVisible && !(*it)->getVisibility()) continue;
@@ -1953,6 +1956,7 @@ void SetOrderN(GModel *m, int order, bool linear, bool incomplete,
   }
 
   for(auto it = m->firstRegion(); it != m->lastRegion(); ++it) {
+    if(gmshMeshCancelled()) break;
     Msg::Info("Meshing volume %d order %d", (*it)->tag(), order);
     Msg::ProgressMeter(++counter, false, msg);
     if(onlyVisible && !(*it)->getVisibility()) continue;
@@ -1974,7 +1978,7 @@ void SetOrderN(GModel *m, int order, bool linear, bool incomplete,
   Msg::StopProgressMeter();
   double t2 = Cpu(), w2 = TimeOfDay();
 
-  if(!linear && !CTX::instance()->mesh.hoSkipQualityCheck) {
+  if(!gmshMeshCancelled() && !linear && !CTX::instance()->mesh.hoSkipQualityCheck) {
     std::vector<MElement *> bad;
     double worst;
     checkHighOrderSurfaceMesh("Surface mesh", m, bad, worst);

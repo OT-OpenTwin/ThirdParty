@@ -3,6 +3,8 @@
 // See the LICENSE.txt file in the Gmsh root directory for license information.
 // Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
 
+#include "../../api/gmshCancel.h"
+#include <atomic>
 #include <sstream>
 #include <limits>
 #include <stdlib.h>
@@ -617,6 +619,18 @@ static void PrintHexDominantMeshQuality(GModel *m, double wall, double cpu)
   Msg::Info("  %-24s %9.2f  %9.2f", "total", TimeOfDay() - wall, Cpu() - cpu);
 }
 
+static std::atomic<bool> meshCancelled{false};
+
+extern "C" void gmshSetMeshCancellation(int requested)
+{
+  meshCancelled.store(requested != 0, std::memory_order_relaxed);
+}
+
+extern "C" int gmshMeshCancelled(void)
+{
+  return meshCancelled.load(std::memory_order_relaxed);
+}
+
 static void Mesh1D(GModel *m)
 {
   if(CTX::instance()->abortOnError && Msg::GetErrorCount()) return;
@@ -663,7 +677,7 @@ static void Mesh1D(GModel *m)
     bool exceptions = false;
 #pragma omp parallel for schedule(dynamic) num_threads(nthreads)
     for(size_t K = 0; K < temp.size(); K++) {
-      if(exceptions) continue;
+      if(exceptions || gmshMeshCancelled()) continue;
       int localPending = 0;
       GEdge *ed = temp[K];
       if(ed->meshStatistics.status == GEdge::PENDING) {
@@ -918,7 +932,7 @@ static void Mesh2D(GModel *m)
         for(std::size_t i = 0; i < cost.size(); i++) temp[i] = cost[i].second;
       }
       auto meshOne = [&](GFace *gf) {
-        if(exceptions) return;
+        if(exceptions || gmshMeshCancelled()) return;
         int localPending = 0;
         if(gf->meshStatistics.status == GFace::PENDING) {
           backgroundMesh::current()->unset();
@@ -1070,6 +1084,7 @@ static void Mesh3D(GModel *m)
 #else
     const bool fillerAlone = false;
 #endif
+    if(gmshMeshCancelled()) break;
     if(!fillerAlone) MeshDelaunayVolume(connected[i]);
 
 #if defined(HAVE_DOMHEX) && defined(HAVE_HXT)
@@ -2010,6 +2025,7 @@ bool GenerateMesh(GModel *m, int ask, bool nested)
     deleteMeshesMeshedAgain(m, 1);
     Mesh0D(m);
     Mesh1D(m);
+    if(gmshMeshCancelled()) return false;
     quantize1DIfNeeded(m);
     if(generateMeshDepth == 1)
       AddMeshStageTime("1D mesh", TimeOfDay() - w, Cpu() - c);
@@ -2028,6 +2044,7 @@ bool GenerateMesh(GModel *m, int ask, bool nested)
        !CTX::instance()->mesh.meshOnlyVisible && makeCurveMeshesEven(m))
       std::for_each(m->firstFace(), m->lastFace(), deMeshGFace());
     Mesh2D(m);
+    if(gmshMeshCancelled()) return false;
     if(generateMeshDepth == 1)
       AddMeshStageTime("2D mesh", TimeOfDay() - w, Cpu() - c);
   }
@@ -2043,6 +2060,7 @@ bool GenerateMesh(GModel *m, int ask, bool nested)
     const std::size_t first = meshStageTimes.size();
     const double w = TimeOfDay(), c = Cpu();
     Mesh3D(m);
+    if(gmshMeshCancelled()) return false;
     if(generateMeshDepth == 1 && meshStageTimes.size() > first)
       addRemainingStageTime("3D, other", first, w, c);
   }

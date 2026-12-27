@@ -6,6 +6,7 @@
 // Contributor(s):
 //   Célestin Marot
 
+#include "../../../../api/gmshCancel.h"
 #include "hxt_tetOpti.h"
 #include "hxt_tetFlag.h"
 #include "hxt_edgeRemoval.h"
@@ -524,7 +525,7 @@ HXTStatus hxtOptimizeTetrahedra(HXTMesh *mesh,
   uint32_t seed = 1;
   volatile HXTStatus globalStatus = HXT_STATUS_OK;
   
-  while(1) {
+  while(!gmshMeshCancelled()) {
     /**************************************************************************
      * Choosing the number of threads and the method that we are going to use
      **************************************************************************/

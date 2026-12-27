@@ -3,6 +3,7 @@
 // See the LICENSE.txt file in the Gmsh root directory for license information.
 // Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
 
+#include "../../api/gmshCancel.h"
 #include <limits>
 #include <set>
 #include <map>
@@ -1115,7 +1116,7 @@ void bowyerWatson(GFace *gf, int MAXPNT,
   }
 
   int ITER = 0;
-  while(1) {
+  while(!gmshMeshCancelled()) {
     MTri3 *worst = *AllTris.begin();
     if(worst->isDeleted()) {
       delete worst->tri();
@@ -1351,7 +1352,7 @@ void bowyerWatsonFrontal(GFace *gf, std::map<MVertex *, MVertex *> *equivalence,
 
   // insert points
   //int ITERATION = 0;
-  while(1) {
+  while(!gmshMeshCancelled()) {
     //++ITERATION;
     // if(ITERATION % 1 == 0 && Msg::GetVerbosity() == 99){
     //   char name[245];
@@ -1557,7 +1558,7 @@ void bowyerWatsonFrontalLayers(
   // insert points
   int ITERATION = 1;
   int max_layers = quad ? 10000 : 4;
-  while(1) {
+  while(!gmshMeshCancelled()) {
     ITERATION++;
     // if(ITERATION % 1 == 0 && Msg::GetVerbosity() == 99){
     //   char name[245];

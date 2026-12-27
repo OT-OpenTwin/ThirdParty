@@ -23,8 +23,19 @@ testing Services/TetMeshService in OpenTwin.
 
 ## Upstream and local changes
 
+See the [Gmsh upgrade guide](../README.md) for the source patch, cancellation
+points and verification steps when porting to another release.
+
 [Official source archive](https://gmsh.info/src/gmsh-5.0.0-source.tgz)
 (SHA-256 53c52947240ef56edd82ca568f82345a0b4b7814e6090bb473233dab32b56851).
 The local variable names far in src/geo/OCCFace.cpp and near in
 contrib/discreteCADModeler/DiscreteCADModeler.cpp were changed to isFar
 and isNear to avoid Windows macros. See LICENSE.txt for the Gmsh license.
+
+OpenTwin adds cooperative cancellation via api/gmshCancel.h. Deploy the
+matching gmsh.dll with TetMeshService. Only gmshSetMeshCancellation(1)
+may be called by the cancellation thread. The generator, Delaunay and
+HXT loops and high-order conversion poll a process-wide atomic flag at
+safe boundaries. A cancelled call can return normally with a partial mesh.
+Discard that model and reset the flag with gmshSetMeshCancellation(0)
+before starting the next run. Keep these patches when upgrading Gmsh.

@@ -3,6 +3,7 @@
 // See the LICENSE.txt file in the Gmsh root directory for license information.
 // Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
 
+#include "../../api/gmshCancel.h"
 #include <array>
 #include <cstring>
 #include <set>
@@ -1016,7 +1017,7 @@ void refineRegionFlat(GRegion *gr, int maxIter,
 
   std::vector<std::uint32_t> shell, cavity, newTets;
 
-  while(1) {
+  while(!gmshMeshCancelled()) {
     if(maxIter > 0 && ITER >= maxIter) {
       Msg::Info("Max. number of iterations reached (%d) - stopping insertion",
                 ITER);

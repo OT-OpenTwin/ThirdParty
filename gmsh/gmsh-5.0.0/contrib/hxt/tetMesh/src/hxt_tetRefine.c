@@ -6,6 +6,7 @@
 // Contributor(s):
 //   Célestin Marot
 
+#include "../../../../api/gmshCancel.h"
 #include "hxt_tetDelaunay.h"
 #include "predicates.h"
 #include "hxt_tetFlag.h"
@@ -370,7 +371,7 @@ HXTStatus hxtRefineTetrahedra(HXTMesh* mesh,
   uint32_t* startPt; // see balanceRefineWork
   HXT_CHECK( hxtMalloc(&startPt, (maxThreads+1)*sizeof(uint32_t)) );
 
-  for(int iter=0; iter<42; iter++) {
+  for(int iter=0; iter<42 && !gmshMeshCancelled(); iter++) {
 
     delOptions->insertionFirst = mesh->vertices.num;
 

@@ -13,6 +13,7 @@
 // re-tetrahedralized by an exhaustive search of the tetrahedralization whose
 // worst tet is the best.
 
+#include "../../api/gmshCancel.h"
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
@@ -1537,7 +1538,7 @@ namespace pdel3d {
       int nthreads = maxThreads;
       double conflictRatio = 0.;
       bool curveIsDefault = false;
-      for(int round = 0; round < 10; round++) {
+      for(int round = 0; round < 10 && !gmshMeshCancelled(); round++) {
         std::size_t numTodo = 0;
         for(auto &b : bad) numTodo += b.todo;
         if(!numTodo) break;
@@ -1608,7 +1609,7 @@ namespace pdel3d {
           const Partition &P = L.partition;
           for(std::size_t i = 0; i < P.numElem && !L.noSpace; i++) {
             badTet &b = bad[(P.firstElem + i) % bad.size()];
-            if(!b.todo) continue;
+            if(!b.todo || gmshMeshCancelled()) continue;
             if(m.isDeleted(b.t) || K.qual[b.t] >= opt.qualityMin) {
               b.todo = 0;
               continue;
@@ -1684,7 +1685,7 @@ namespace pdel3d {
     // a Steiner point for each ill-shaped tet left, one tet after the other,
     // then the cycles again, which relocate the new points
     std::size_t totalSteiner = 0;
-    if(opt.steinerPoints) {
+    if(opt.steinerPoints && !gmshMeshCancelled()) {
       std::vector<tIdx> ill;
       for(std::size_t t = 0; t < m.ntet; t++)
         if(K.inVolume((tIdx)t) && K.qual[t] < Optimizer::illQuality)

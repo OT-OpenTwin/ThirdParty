@@ -13,6 +13,7 @@
 // which is below. Optimizing a region is in meshGRegionOptimize.cpp; the
 // parallel mesher (pdel3d) is in meshGRegionParallelDelaunay.cpp.
 
+#include "../../api/gmshCancel.h"
 #include <array>
 #include <cstring>
 #include <set>
@@ -2623,7 +2624,7 @@ refineRegionMTet4(GRegion *gr, int maxIter, double worstTetRadiusTarget,
 
   // main loop in Delaunay inserstion starts here
 
-  while(1) {
+  while(!gmshMeshCancelled()) {
     if(maxIter > 0 && ITER >= maxIter) {
       Msg::Info("Max. number of iterations reached (%d) - stopping insertion",
                 ITER);
