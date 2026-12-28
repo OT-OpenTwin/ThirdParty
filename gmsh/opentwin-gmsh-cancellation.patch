@@ -1,0 +1,376 @@
+diff --git a/api/gmshCancel.h b/api/gmshCancel.h
+new file mode 100644
+index 00000000000..f43cc51a169
+--- /dev/null
++++ b/api/gmshCancel.h
+@@ -0,0 +1,14 @@
++// OpenTwin extension for Gmsh 5.0. Only this flag may be changed from another
++// thread. A stopped mesh must be discarded. Reset before the next operation.
++#pragma once
++#ifdef __cplusplus
++extern "C" {
++#endif
++#if defined(_WIN32) && defined(GMSH_DLL_EXPORT)
++__declspec(dllexport)
++#endif
++void gmshSetMeshCancellation(int requested);
++int gmshMeshCancelled(void);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/contrib/hxt/tetMesh/src/hxt_tetOpti.c b/contrib/hxt/tetMesh/src/hxt_tetOpti.c
+index 6d643b8fb3c..5de4c65b349 100644
+--- a/contrib/hxt/tetMesh/src/hxt_tetOpti.c
++++ b/contrib/hxt/tetMesh/src/hxt_tetOpti.c
+@@ -6,6 +6,7 @@
+ // Contributor(s):
+ //   Célestin Marot
+ 
++#include "../../../../api/gmshCancel.h"
+ #include "hxt_tetOpti.h"
+ #include "hxt_tetFlag.h"
+ #include "hxt_edgeRemoval.h"
+@@ -524,7 +525,7 @@ HXTStatus hxtOptimizeTetrahedra(HXTMesh *mesh,
+   uint32_t seed = 1;
+   volatile HXTStatus globalStatus = HXT_STATUS_OK;
+   
+-  while(1) {
++  while(!gmshMeshCancelled()) {
+     /**************************************************************************
+      * Choosing the number of threads and the method that we are going to use
+      **************************************************************************/
+diff --git a/contrib/hxt/tetMesh/src/hxt_tetRefine.c b/contrib/hxt/tetMesh/src/hxt_tetRefine.c
+index 80133fdde8c..9e7d7c34114 100644
+--- a/contrib/hxt/tetMesh/src/hxt_tetRefine.c
++++ b/contrib/hxt/tetMesh/src/hxt_tetRefine.c
+@@ -6,6 +6,7 @@
+ // Contributor(s):
+ //   Célestin Marot
+ 
++#include "../../../../api/gmshCancel.h"
+ #include "hxt_tetDelaunay.h"
+ #include "predicates.h"
+ #include "hxt_tetFlag.h"
+@@ -370,7 +371,7 @@ HXTStatus hxtRefineTetrahedra(HXTMesh* mesh,
+   uint32_t* startPt; // see balanceRefineWork
+   HXT_CHECK( hxtMalloc(&startPt, (maxThreads+1)*sizeof(uint32_t)) );
+ 
+-  for(int iter=0; iter<42; iter++) {
++  for(int iter=0; iter<42 && !gmshMeshCancelled(); iter++) {
+ 
+     delOptions->insertionFirst = mesh->vertices.num;
+ 
+diff --git a/src/mesh/Generator.cpp b/src/mesh/Generator.cpp
+index 459a8d8f590..7270fd70bde 100644
+--- a/src/mesh/Generator.cpp
++++ b/src/mesh/Generator.cpp
+@@ -3,6 +3,8 @@
+ // See the LICENSE.txt file in the Gmsh root directory for license information.
+ // Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
+ 
++#include "../../api/gmshCancel.h"
++#include <atomic>
+ #include <sstream>
+ #include <limits>
+ #include <stdlib.h>
+@@ -617,6 +619,18 @@ static void PrintHexDominantMeshQuality(GModel *m, double wall, double cpu)
+   Msg::Info("  %-24s %9.2f  %9.2f", "total", TimeOfDay() - wall, Cpu() - cpu);
+ }
+ 
++static std::atomic<bool> meshCancelled{false};
++
++extern "C" void gmshSetMeshCancellation(int requested)
++{
++  meshCancelled.store(requested != 0, std::memory_order_relaxed);
++}
++
++extern "C" int gmshMeshCancelled(void)
++{
++  return meshCancelled.load(std::memory_order_relaxed);
++}
++
+ static void Mesh1D(GModel *m)
+ {
+   if(CTX::instance()->abortOnError && Msg::GetErrorCount()) return;
+@@ -663,7 +677,7 @@ static void Mesh1D(GModel *m)
+     bool exceptions = false;
+ #pragma omp parallel for schedule(dynamic) num_threads(nthreads)
+     for(size_t K = 0; K < temp.size(); K++) {
+-      if(exceptions) continue;
++      if(exceptions || gmshMeshCancelled()) continue;
+       int localPending = 0;
+       GEdge *ed = temp[K];
+       if(ed->meshStatistics.status == GEdge::PENDING) {
+@@ -918,7 +932,7 @@ static void Mesh2D(GModel *m)
+         for(std::size_t i = 0; i < cost.size(); i++) temp[i] = cost[i].second;
+       }
+       auto meshOne = [&](GFace *gf) {
+-        if(exceptions) return;
++        if(exceptions || gmshMeshCancelled()) return;
+         int localPending = 0;
+         if(gf->meshStatistics.status == GFace::PENDING) {
+           backgroundMesh::current()->unset();
+@@ -1070,6 +1084,7 @@ static void Mesh3D(GModel *m)
+ #else
+     const bool fillerAlone = false;
+ #endif
++    if(gmshMeshCancelled()) break;
+     if(!fillerAlone) MeshDelaunayVolume(connected[i]);
+ 
+ #if defined(HAVE_DOMHEX) && defined(HAVE_HXT)
+@@ -2010,6 +2025,7 @@ bool GenerateMesh(GModel *m, int ask, bool nested)
+     deleteMeshesMeshedAgain(m, 1);
+     Mesh0D(m);
+     Mesh1D(m);
++    if(gmshMeshCancelled()) return false;
+     quantize1DIfNeeded(m);
+     if(generateMeshDepth == 1)
+       AddMeshStageTime("1D mesh", TimeOfDay() - w, Cpu() - c);
+@@ -2028,6 +2044,7 @@ bool GenerateMesh(GModel *m, int ask, bool nested)
+        !CTX::instance()->mesh.meshOnlyVisible && makeCurveMeshesEven(m))
+       std::for_each(m->firstFace(), m->lastFace(), deMeshGFace());
+     Mesh2D(m);
++    if(gmshMeshCancelled()) return false;
+     if(generateMeshDepth == 1)
+       AddMeshStageTime("2D mesh", TimeOfDay() - w, Cpu() - c);
+   }
+@@ -2043,6 +2060,7 @@ bool GenerateMesh(GModel *m, int ask, bool nested)
+     const std::size_t first = meshStageTimes.size();
+     const double w = TimeOfDay(), c = Cpu();
+     Mesh3D(m);
++    if(gmshMeshCancelled()) return false;
+     if(generateMeshDepth == 1 && meshStageTimes.size() > first)
+       addRemainingStageTime("3D, other", first, w, c);
+   }
+diff --git a/src/mesh/HighOrder.cpp b/src/mesh/HighOrder.cpp
+index 25514b4259a..e765bc9f963 100644
+--- a/src/mesh/HighOrder.cpp
++++ b/src/mesh/HighOrder.cpp
+@@ -7,6 +7,7 @@
+ //   Koen Hillewaert
+ //
+ 
++#include "../../api/gmshCancel.h"
+ #include <algorithm>
+ #include <sstream>
+ #include <cstdint>
+@@ -1931,6 +1932,7 @@ void SetOrderN(GModel *m, int order, bool linear, bool incomplete,
+   }
+ 
+   for(auto it = m->firstEdge(); it != m->lastEdge(); ++it) {
++    if(gmshMeshCancelled()) break;
+     Msg::Info("Meshing curve %d order %d", (*it)->tag(), order);
+     Msg::ProgressMeter(++counter, false, msg);
+     if(onlyVisible && !(*it)->getVisibility()) continue;
+@@ -1941,6 +1943,7 @@ void SetOrderN(GModel *m, int order, bool linear, bool incomplete,
+   }
+ 
+   for(auto it = m->firstFace(); it != m->lastFace(); ++it) {
++    if(gmshMeshCancelled()) break;
+     Msg::Info("Meshing surface %d order %d", (*it)->tag(), order);
+     Msg::ProgressMeter(++counter, false, msg);
+     if(onlyVisible && !(*it)->getVisibility()) continue;
+@@ -1953,6 +1956,7 @@ void SetOrderN(GModel *m, int order, bool linear, bool incomplete,
+   }
+ 
+   for(auto it = m->firstRegion(); it != m->lastRegion(); ++it) {
++    if(gmshMeshCancelled()) break;
+     Msg::Info("Meshing volume %d order %d", (*it)->tag(), order);
+     Msg::ProgressMeter(++counter, false, msg);
+     if(onlyVisible && !(*it)->getVisibility()) continue;
+@@ -1974,7 +1978,7 @@ void SetOrderN(GModel *m, int order, bool linear, bool incomplete,
+   Msg::StopProgressMeter();
+   double t2 = Cpu(), w2 = TimeOfDay();
+ 
+-  if(!linear && !CTX::instance()->mesh.hoSkipQualityCheck) {
++  if(!gmshMeshCancelled() && !linear && !CTX::instance()->mesh.hoSkipQualityCheck) {
+     std::vector<MElement *> bad;
+     double worst;
+     checkHighOrderSurfaceMesh("Surface mesh", m, bad, worst);
+diff --git a/src/mesh/meshGFaceDelaunay.cpp b/src/mesh/meshGFaceDelaunay.cpp
+index 85b0a42684b..30ce74f840d 100644
+--- a/src/mesh/meshGFaceDelaunay.cpp
++++ b/src/mesh/meshGFaceDelaunay.cpp
+@@ -3,6 +3,7 @@
+ // See the LICENSE.txt file in the Gmsh root directory for license information.
+ // Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
+ 
++#include "../../api/gmshCancel.h"
+ #include <limits>
+ #include <set>
+ #include <map>
+@@ -1115,7 +1116,7 @@ void bowyerWatson(GFace *gf, int MAXPNT,
+   }
+ 
+   int ITER = 0;
+-  while(1) {
++  while(!gmshMeshCancelled()) {
+     MTri3 *worst = *AllTris.begin();
+     if(worst->isDeleted()) {
+       delete worst->tri();
+@@ -1351,7 +1352,7 @@ void bowyerWatsonFrontal(GFace *gf, std::map<MVertex *, MVertex *> *equivalence,
+ 
+   // insert points
+   //int ITERATION = 0;
+-  while(1) {
++  while(!gmshMeshCancelled()) {
+     //++ITERATION;
+     // if(ITERATION % 1 == 0 && Msg::GetVerbosity() == 99){
+     //   char name[245];
+@@ -1557,7 +1558,7 @@ void bowyerWatsonFrontalLayers(
+   // insert points
+   int ITERATION = 1;
+   int max_layers = quad ? 10000 : 4;
+-  while(1) {
++  while(!gmshMeshCancelled()) {
+     ITERATION++;
+     // if(ITERATION % 1 == 0 && Msg::GetVerbosity() == 99){
+     //   char name[245];
+diff --git a/src/mesh/meshGFaceDelaunayFlat.cpp b/src/mesh/meshGFaceDelaunayFlat.cpp
+index 85303db5e7a..f64314cf8d8 100644
+--- a/src/mesh/meshGFaceDelaunayFlat.cpp
++++ b/src/mesh/meshGFaceDelaunayFlat.cpp
+@@ -35,6 +35,7 @@
+ // (measured: worth ~14% on a planar case, nothing on curved ones, node counts
+ // within 0.01%).
+ 
++#include "../../api/gmshCancel.h"
+ #include <set>
+ #include <array>
+ #include <algorithm>
+@@ -1640,7 +1641,7 @@ void bowyerWatsonFlat(GFace *gf, int MAXPNT,
+   AllTris.makeHeap();
+ 
+   int ITER = 0;
+-  while(!AllTris.empty()) {
++  while(!gmshMeshCancelled() && !AllTris.empty()) {
+     // pop() releases the slot of a triangle that was deleted while queued,
+     // which the std::set version can only do when it reaches the front
+     std::size_t worst = AllTris.pop();
+@@ -1703,7 +1704,7 @@ void bowyerWatsonFrontalFlat(
+     };
+ 
+   // insert points
+-  while(!ActiveTris.empty()) {
++  while(!gmshMeshCancelled() && !ActiveTris.empty()) {
+     std::size_t worst = ActiveTris.pop();
+ 
+     if(!(DATA.flags[worst] & TRI_DELETED) &&
+diff --git a/src/mesh/meshGRegionDelaunay.cpp b/src/mesh/meshGRegionDelaunay.cpp
+index e1e0f765cf5..9f73244959c 100644
+--- a/src/mesh/meshGRegionDelaunay.cpp
++++ b/src/mesh/meshGRegionDelaunay.cpp
+@@ -13,6 +13,7 @@
+ // which is below. Optimizing a region is in meshGRegionOptimize.cpp; the
+ // parallel mesher (pdel3d) is in meshGRegionParallelDelaunay.cpp.
+ 
++#include "../../api/gmshCancel.h"
+ #include <array>
+ #include <cstring>
+ #include <set>
+@@ -2623,7 +2624,7 @@ refineRegionMTet4(GRegion *gr, int maxIter, double worstTetRadiusTarget,
+ 
+   // main loop in Delaunay inserstion starts here
+ 
+-  while(1) {
++  while(!gmshMeshCancelled()) {
+     if(maxIter > 0 && ITER >= maxIter) {
+       Msg::Info("Max. number of iterations reached (%d) - stopping insertion",
+                 ITER);
+diff --git a/src/mesh/meshGRegionDelaunayFlat.cpp b/src/mesh/meshGRegionDelaunayFlat.cpp
+index 4b8a336b0b1..7f7075860da 100644
+--- a/src/mesh/meshGRegionDelaunayFlat.cpp
++++ b/src/mesh/meshGRegionDelaunayFlat.cpp
+@@ -3,6 +3,7 @@
+ // See the LICENSE.txt file in the Gmsh root directory for license information.
+ // Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
+ 
++#include "../../api/gmshCancel.h"
+ #include <array>
+ #include <cstring>
+ #include <set>
+@@ -1016,7 +1017,7 @@ void refineRegionFlat(GRegion *gr, int maxIter,
+ 
+   std::vector<std::uint32_t> shell, cavity, newTets;
+ 
+-  while(1) {
++  while(!gmshMeshCancelled()) {
+     if(maxIter > 0 && ITER >= maxIter) {
+       Msg::Info("Max. number of iterations reached (%d) - stopping insertion",
+                 ITER);
+diff --git a/src/mesh/meshGRegionParallelDelaunay.cpp b/src/mesh/meshGRegionParallelDelaunay.cpp
+index d560be7c9e4..fee47e8dc95 100644
+--- a/src/mesh/meshGRegionParallelDelaunay.cpp
++++ b/src/mesh/meshGRegionParallelDelaunay.cpp
+@@ -38,6 +38,7 @@
+ //   surfaces, embedded curves, surfaces and points, mesh size fields, and
+ //   quadrangles on the boundary through pyramids.
+ 
++#include "../../api/gmshCancel.h"
+ #include <algorithm>
+ #include <array>
+ #include <atomic>
+@@ -3592,7 +3593,7 @@ namespace pdel3d {
+     std::vector<std::vector<double>> localPts(nthreads);
+     std::vector<std::vector<tIdx>> localTets(nthreads);
+     std::size_t lastKept = m.ntet / 8;
+-    for(int iter = 0; iter < 42; iter++) {
++    for(int iter = 0; iter < 42 && !gmshMeshCancelled(); iter++) {
+       const double t1 = TimeOfDay();
+       // one candidate per unprocessed tet; the unprocessed tets are the new
+       // ones, gathered at the end of the array, hence the dynamic schedule.
+@@ -5206,6 +5207,7 @@ static int meshRegions(std::vector<GRegion *> &regions, splitQuadRecovery &sqr,
+     opt.sizeData = &sd;
+     opt.verbosity = verbosity;
+     pdel3d::refine(m, opt);
++    if(gmshMeshCancelled()) return 0;
+     if(sd.failed) {
+       Msg::Warning("Mesh size evaluation failed");
+       return 1;
+@@ -5230,6 +5232,7 @@ static int meshRegions(std::vector<GRegion *> &regions, splitQuadRecovery &sqr,
+     // the tets of the given points are an intermediate mesh, combined next
+     opt.verbosity = points ? 0 : verbosity;
+     pdel3d::optimize(m, opt);
++    if(gmshMeshCancelled() && !points) return 0;
+     if(Msg::GetVerbosity() > 5) m.verify(false);
+     Msg::Info("Done optimizing mesh (Wall %gs)", TimeOfDay() - t3);
+     t3 = TimeOfDay();
+diff --git a/src/mesh/meshGRegionParallelOptimize.cpp b/src/mesh/meshGRegionParallelOptimize.cpp
+index 6634c33ff3d..4ed55c4e51f 100644
+--- a/src/mesh/meshGRegionParallelOptimize.cpp
++++ b/src/mesh/meshGRegionParallelOptimize.cpp
+@@ -13,6 +13,7 @@
+ // re-tetrahedralized by an exhaustive search of the tetrahedralization whose
+ // worst tet is the best.
+ 
++#include "../../api/gmshCancel.h"
+ #include <algorithm>
+ #include <atomic>
+ #include <cfloat>
+@@ -1537,7 +1538,7 @@ namespace pdel3d {
+       int nthreads = maxThreads;
+       double conflictRatio = 0.;
+       bool curveIsDefault = false;
+-      for(int round = 0; round < 10; round++) {
++      for(int round = 0; round < 10 && !gmshMeshCancelled(); round++) {
+         std::size_t numTodo = 0;
+         for(auto &b : bad) numTodo += b.todo;
+         if(!numTodo) break;
+@@ -1608,7 +1609,7 @@ namespace pdel3d {
+           const Partition &P = L.partition;
+           for(std::size_t i = 0; i < P.numElem && !L.noSpace; i++) {
+             badTet &b = bad[(P.firstElem + i) % bad.size()];
+-            if(!b.todo) continue;
++            if(!b.todo || gmshMeshCancelled()) continue;
+             if(m.isDeleted(b.t) || K.qual[b.t] >= opt.qualityMin) {
+               b.todo = 0;
+               continue;
+@@ -1684,7 +1685,7 @@ namespace pdel3d {
+     // a Steiner point for each ill-shaped tet left, one tet after the other,
+     // then the cycles again, which relocate the new points
+     std::size_t totalSteiner = 0;
+-    if(opt.steinerPoints) {
++    if(opt.steinerPoints && !gmshMeshCancelled()) {
+       std::vector<tIdx> ill;
+       for(std::size_t t = 0; t < m.ntet; t++)
+         if(K.inVolume((tIdx)t) && K.qual[t] < Optimizer::illQuality)

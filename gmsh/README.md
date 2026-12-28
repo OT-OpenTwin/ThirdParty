@@ -22,23 +22,23 @@ patch. Adapt [the ignore rules](.gitignore) for the new build directory.
 
 ## 2. Transfer the cancellation patch
 
-Run PowerShell from the **ThirdParty repository root**. Replace `X.Y.Z` with
-the target version. The two revisions are the original OpenTwin 5.0.0 import
-and the cancellation change. The path filter excludes binaries and build notes.
+Use [opentwin-gmsh-cancellation.patch](opentwin-gmsh-cancellation.patch)
+directly. It contains the 11 source changes from the OpenTwin 5.0.0 import
+(`e365afc379c`) to the cancellation revision (`e2d24e7528a`). All paths are
+relative to the Gmsh source root. Run PowerShell from the **ThirdParty
+repository root** and replace `X.Y.Z` with the target version.
 
 ```powershell
 $target = 'gmsh/gmsh-X.Y.Z'
-$patch = Join-Path $env:TEMP 'opentwin-gmsh-cancellation.patch'
-git diff --output=$patch e365afc379c e2d24e7528a -- gmsh/gmsh-5.0.0/api gmsh/gmsh-5.0.0/src gmsh/gmsh-5.0.0/contrib
+$patch = 'gmsh/opentwin-gmsh-cancellation.patch'
 git apply --stat $patch
-git apply --check -p3 --directory=$target $patch
+git apply --check --directory=$target $patch
 ```
 
-Expect 11 source files. `-p3` strips `a/gmsh/gmsh-5.0.0/` or its `b/`
-counterpart. Only after a successful check, apply the patch in the same shell.
+After a successful check, apply the patch in the same shell.
 
 ```powershell
-git apply -p3 --directory=$target $patch
+git apply --directory=$target $patch
 git status --short -- $target
 ```
 
@@ -102,5 +102,13 @@ Cancellation latency depends on the longest uninterrupted unit of work.
    Immediately run again without restarting. Verify successful generation and
    compare the mesh quality with a normal run.
 
-For the next upgrade, record the new source revision and the corresponding
-OpenTwin patch revision here, along with any changed cancellation points.
+After porting, refresh the patch for the next upgrade. Set `$base` and
+`$ported` to the new import and cancellation revisions and reuse `$target`
+and `$patch` from section 2. Adjust the source directories if needed.
+
+```powershell
+git diff --relative=$target --output=$patch $base $ported -- "$target/api" "$target/src" "$target/contrib"
+git apply --reverse --check --directory=$target $patch
+```
+
+Update the revision IDs, file count and cancellation points in this guide.
